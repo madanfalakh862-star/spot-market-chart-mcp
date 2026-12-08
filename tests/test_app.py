@@ -333,7 +333,117 @@ async def test_fastapi_rest_routes() -> None:
 
         r_btc_candles = await client.get("/api/candles/BTCUSD?timeframe=M5&count=5")
         assert r_btc_candles.status_code == 200
-        assert len(r_btc_candles.json()["candles"]) == 5
+        btc_bars = r_btc_candles.json()["candles"]
+        assert len(btc_bars) == 5
+
+        # Historical pan-left pagination using `before`
+        oldest_ts = btc_bars[0]["time"]
+        r_older = await client.get(
+            f"/api/candles/BTCUSD?timeframe=M5&count=5&before={oldest_ts}"
+        )
+        assert r_older.status_code == 200
+        older_bars = r_older.json()["candles"]
+        assert len(older_bars) == 5
+        assert older_bars[-1]["time"] < oldest_ts
+
+        # 60-formula Quant Bot REST endpoint
+        r_quant = await client.get("/api/quant/BTCUSD?timeframe=H1&count=250")
+        assert r_quant.status_code == 200
+        q_json = r_quant.json()
+        assert q_json["formula_count"] == 60
+        assert len(q_json["formulas"]) == 60
+        assert -100.0 <= q_json["composite_score"] <= 100.0
+        assert "stop_loss_1_5_atr" in q_json["risk_plan"]
+
+        # Multi-timeframe Quant Confluence REST endpoint
+        r_mtf = await client.get("/api/quant/BTCUSD/mtf")
+        assert r_mtf.status_code == 200
+        mtf_json = r_mtf.json()
+        assert mtf_json["formula_count_per_timeframe"] == 60
+        assert set(mtf_json["timeframes_analyzed"]) == {"M15", "H1", "H4", "D1"}
+
+
+def test_quant_engine_60_formulas_exact() -> None:
+    import math
+    from quant_engine import compute_quant_analysis
+
+    # Generate 260 realistic synthetic OHLC bars
+    candles = []
+    price = 3700.0
+    base_ts = 1790000000
+    for i in range(260):
+        drift = 0.45 * math.sin(i / 12.0) + 0.18
+        open_p = price
+        close_p = max(100.0, open_p + drift)
+        high_p = max(open_p, close_p) + 2.5
+        low_p = min(open_p, close_p) - 2.2
+        candles.append(
+            {
+                "time": base_ts + i * 3600,
+                "open": open_p,
+                "high": high_p,
+                "low": low_p,
+                "close": close_p,
+                "volume": 1000.0 + i * 5.0,
+            }
+        )
+        price = close_p
+
+    report = compute_quant_analysis("XAUUSD", "H1", candles, decimals=2)
+    assert report["formula_count"] == 60
+    assert len(report["formulas"]) == 60
+    ids = [f["id"] for f in report["formulas"]]
+    assert ids == list(range(1, 61))
+    categories = {f["category"] for f in report["formulas"]}
+    assert len(categories) == 6
+    # All 60 formulas should have numeric values with 260 bars
+    non_null = [f for f in report["formulas"] if f["value"] is not None]
+    assert len(non_null) == 60
+
+
+@pytest.mark.asyncio
+async def test_twelvedata_historical_before_pagination(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TWELVEDATA_API_KEY", "test-key-hist")
+    seen_end_dates: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "api.twelvedata.com" in str(request.url):
+            seen_end_dates.append(request.url.params.get("end_date"))
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ok",
+                    "values": [
+                        {
+                            "datetime": "2026-12-07 10:00:00",
+                            "open": "3750.0",
+                            "high": "3755.0",
+                            "low": "3748.0",
+                            "close": "3752.0",
+                        },
+                        {
+                            "datetime": "2026-12-07 09:00:00",
+                            "open": "3745.0",
+                            "high": "3751.0",
+                            "low": "3744.0",
+                            "close": "3750.0",
+                        },
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        svc = MarketDataService(http_client=client)
+        # 2026-12-07 11:00:00 UTC = 1796641200
+        res = await svc.get_candles("XAUUSD", "H1", count=100, before=1796641200)
+        assert len(seen_end_dates) == 1
+        assert seen_end_dates[0] == "2026-12-07 10:59:59"
+        assert res["count"] == 2
+        assert res["synced_with_live"] is False
+        assert res["candles"][-1]["time"] < 1796641200
 
 
 @pytest.mark.asyncio
@@ -378,13 +488,14 @@ async def test_fastmcp_streamable_http_end_to_end() -> None:
                 "get_live_price",
                 "get_candles",
                 "get_multi_market_overview",
+                "get_quant_analysis",
+                "get_multi_timeframe_analysis",
             }.issubset(tool_names)
 
             xau_res = await mcp_client.call_tool(
                 "get_live_price", {"symbol": "XAUUSD"}
             )
-            xau_text = xau_res.content[0].text
-            xau_data = json.loads(xau_text)
+            xau_data = json.loads(xau_res.content[0].text)
             assert xau_data["symbol"] == "XAUUSD"
             assert xau_data["bid"] > 0
 
@@ -399,6 +510,15 @@ async def test_fastmcp_streamable_http_end_to_end() -> None:
             ov_res = await mcp_client.call_tool("get_multi_market_overview", {})
             ov_data = json.loads(ov_res.content[0].text)
             assert ov_data["available_symbols"] == 5
+
+            quant_res = await mcp_client.call_tool(
+                "get_quant_analysis",
+                {"symbol": "BTCUSD", "timeframe": "H1", "count": 250},
+            )
+            quant_data = json.loads(quant_res.content[0].text)
+            assert quant_data["symbol"] == "BTCUSD"
+            assert quant_data["formula_count"] == 60
+            assert len(quant_data["formulas"]) == 60
     finally:
         proc.terminate()
         try:

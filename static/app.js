@@ -52,6 +52,7 @@
     hudSymbol: document.getElementById("hud-symbol"),
     hudTf: document.getElementById("hud-tf"),
     hudSource: document.getElementById("hud-source"),
+    historyBadge: document.getElementById("history-badge"),
     hudO: document.getElementById("hud-o"),
     hudH: document.getElementById("hud-h"),
     hudL: document.getElementById("hud-l"),
@@ -60,6 +61,25 @@
     hudTime: document.getElementById("hud-time"),
     provenanceText: document.getElementById("provenance-text"),
     lastUpdatedText: document.getElementById("last-updated-text"),
+    quantToggleBtn: document.getElementById("quant-toggle-btn"),
+    quantDrawer: document.getElementById("quant-drawer"),
+    quantCloseBtn: document.getElementById("quant-close-btn"),
+    quantRefreshBtn: document.getElementById("quant-refresh-btn"),
+    quantSubtitle: document.getElementById("quant-subtitle"),
+    quantScore: document.getElementById("quant-score"),
+    quantVerdict: document.getElementById("quant-verdict"),
+    quantRegime: document.getElementById("quant-regime"),
+    quantScoreBar: document.getElementById("quant-score-bar"),
+    quantVotes: document.getElementById("quant-votes"),
+    qrBias: document.getElementById("qr-bias"),
+    qrEntry: document.getElementById("qr-entry"),
+    qrSl: document.getElementById("qr-sl"),
+    qrTp1: document.getElementById("qr-tp1"),
+    qrTp2: document.getElementById("qr-tp2"),
+    qrSr: document.getElementById("qr-sr"),
+    quantCatTabs: Array.from(document.querySelectorAll(".cat-tab")),
+    quantStatus: document.getElementById("quant-status"),
+    quantFormulaList: document.getElementById("quant-formula-list"),
   };
 
   const state = {
@@ -70,6 +90,11 @@
     candles: [],
     lastCandle: null,
     lastMid: null,
+    loadingHistory: false,
+    hasMoreHistory: true,
+    quantOpen: false,
+    quantData: null,
+    quantCategory: "ALL",
     pollTimerId: null,
     candleRefreshTimerId: null,
     overviewTimerId: null,
@@ -274,6 +299,19 @@
       }
     });
 
+    chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+      if (!range || range.from === null || range.from === undefined) return;
+      if (state.suppressHistoryLoad) return;
+      if (
+        range.from < 15 &&
+        !state.loadingHistory &&
+        state.hasMoreHistory &&
+        state.candles.length >= 20
+      ) {
+        loadOlderCandles(state.symbol, state.timeframe, state.sessionToken);
+      }
+    });
+
     const observer = new ResizeObserver((entries) => {
       for (const entry of entries) {
         const { width, height } = entry.contentRect;
@@ -432,13 +470,42 @@
     }
   }
 
+  function updateHistoryBadge() {
+    if (!dom.historyBadge) return;
+    const count = state.candles.length;
+    if (!count) {
+      dom.historyBadge.textContent = "-- bars";
+      return;
+    }
+    if (state.loadingHistory) {
+      dom.historyBadge.textContent = `${count} bars (loading...)`;
+      return;
+    }
+    dom.historyBadge.textContent = state.hasMoreHistory
+      ? `${count} bars · pan left for more`
+      : `${count} bars (full)`;
+  }
+
+  function focusRecentWindow(barCount = 140) {
+    if (!state.chart || !state.candles.length) return;
+    const total = state.candles.length;
+    if (total <= barCount) {
+      state.chart.timeScale().fitContent();
+      return;
+    }
+    state.chart.timeScale().setVisibleLogicalRange({
+      from: total - barCount,
+      to: total + 6,
+    });
+  }
+
   async function loadCandles(symbol, timeframe, token, fit = true) {
     try {
       const signal = state.abortController ? state.abortController.signal : undefined;
       const res = await fetch(
         `/api/candles/${encodeURIComponent(symbol)}?timeframe=${encodeURIComponent(
           timeframe
-        )}&count=180`,
+        )}&count=1000`,
         { signal }
       );
       const payload = await res.json();
@@ -459,20 +526,106 @@
       const bars = Array.isArray(payload.candles) ? payload.candles : [];
       if (!bars.length) return;
 
-      state.candles = bars;
-      state.lastCandle = bars[bars.length - 1];
+      if (!fit && state.candles.length > bars.length) {
+        // Merge periodic 45s refresh into existing deep history without dropping older bars
+        const mergedMap = new Map();
+        for (const c of state.candles) mergedMap.set(c.time, c);
+        for (const c of bars) mergedMap.set(c.time, c);
+        const merged = Array.from(mergedMap.values()).sort((a, b) => a.time - b.time);
+        state.candles = merged;
+      } else {
+        state.candles = bars;
+        state.hasMoreHistory = payload.has_more !== false;
+      }
+
+      state.lastCandle = state.candles[state.candles.length - 1];
       if (state.candleSeries) {
-        state.candleSeries.setData(bars);
-        forceAutoScale(fit);
+        state.suppressHistoryLoad = true;
+        state.candleSeries.setData(state.candles);
+        forceAutoScale(false);
+        if (fit) {
+          focusRecentWindow(140);
+        }
+        window.requestAnimationFrame(() => {
+          state.suppressHistoryLoad = false;
+        });
       }
       if (!state.crosshairActive) {
         updateLegend(state.lastCandle);
       }
+      updateHistoryBadge();
       showNotice("");
     } catch (err) {
       if (err && err.name === "AbortError") return;
       if (token !== state.sessionToken || symbol !== state.symbol) return;
       showNotice(`Failed to load candles: ${err.message || "Network error"}`);
+    }
+  }
+
+  async function loadOlderCandles(symbol, timeframe, token) {
+    if (
+      state.loadingHistory ||
+      !state.hasMoreHistory ||
+      !state.candles.length ||
+      token !== state.sessionToken
+    ) {
+      return;
+    }
+    const oldestTime = state.candles[0].time;
+    state.loadingHistory = true;
+    updateHistoryBadge();
+
+    try {
+      const prevRange = state.chart
+        ? state.chart.timeScale().getVisibleLogicalRange()
+        : null;
+      const signal = state.abortController ? state.abortController.signal : undefined;
+      const res = await fetch(
+        `/api/candles/${encodeURIComponent(symbol)}?timeframe=${encodeURIComponent(
+          timeframe
+        )}&count=1000&before=${encodeURIComponent(oldestTime)}`,
+        { signal }
+      );
+      const payload = await res.json();
+      if (token !== state.sessionToken || symbol !== state.symbol) return;
+
+      if (!res.ok) {
+        state.hasMoreHistory = false;
+        return;
+      }
+
+      const older = Array.isArray(payload.candles) ? payload.candles : [];
+      const existingTimes = new Set(state.candles.map((c) => c.time));
+      const freshOlder = older.filter((c) => c.time < oldestTime && !existingTimes.has(c.time));
+
+      if (!freshOlder.length) {
+        state.hasMoreHistory = false;
+        return;
+      }
+
+      const merged = [...freshOlder, ...state.candles].sort((a, b) => a.time - b.time);
+      const addedCount = merged.length - state.candles.length;
+      state.candles = merged;
+      state.lastCandle = merged[merged.length - 1];
+      state.hasMoreHistory = payload.has_more !== false && addedCount > 0;
+
+      if (state.candleSeries) {
+        state.candleSeries.setData(merged);
+        if (prevRange && state.chart) {
+          state.chart.timeScale().setVisibleLogicalRange({
+            from: prevRange.from + addedCount,
+            to: prevRange.to + addedCount,
+          });
+        }
+      }
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      state.hasMoreHistory = false;
+    } finally {
+      if (token === state.sessionToken) {
+        state.loadingHistory = false;
+        updateHistoryBadge();
+      }
     }
   }
 
@@ -663,6 +816,133 @@
     }
   }
 
+  function setQuantStatus(message) {
+    if (!dom.quantStatus) return;
+    if (!message) {
+      dom.quantStatus.classList.add("hidden");
+      dom.quantStatus.textContent = "";
+      return;
+    }
+    dom.quantStatus.textContent = message;
+    dom.quantStatus.classList.remove("hidden");
+  }
+
+  function renderQuantFormulas() {
+    if (!dom.quantFormulaList) return;
+    const data = state.quantData;
+    if (!data || !Array.isArray(data.formulas)) {
+      dom.quantFormulaList.innerHTML = "";
+      return;
+    }
+    const items =
+      state.quantCategory === "ALL"
+        ? data.formulas
+        : data.formulas.filter((f) => f.category === state.quantCategory);
+
+    dom.quantFormulaList.innerHTML = items
+      .map((f) => {
+        const valText =
+          f.value === null || f.value === undefined
+            ? "N/A"
+            : `${f.value}${f.unit ? ` ${f.unit}` : ""}`;
+        return `<div class="formula-row">
+          <span class="formula-id">#${f.id}</span>
+          <span class="formula-name" title="${f.category}">${f.name}</span>
+          <span class="formula-val">${valText}</span>
+          <span class="sig-tag ${f.signal}">${f.signal}</span>
+        </div>`;
+      })
+      .join("");
+  }
+
+  function renderQuantPanel(data) {
+    state.quantData = data;
+    if (dom.quantSubtitle) {
+      dom.quantSubtitle.textContent = `${data.symbol} · ${data.timeframe} · ${data.bars_analyzed} bars`;
+    }
+    const score = Number(data.composite_score ?? 0);
+    if (dom.quantScore) {
+      dom.quantScore.textContent = `${score > 0 ? "+" : ""}${score.toFixed(1)}`;
+    }
+    if (dom.quantVerdict) {
+      dom.quantVerdict.textContent = data.signal || "--";
+      dom.quantVerdict.className = `verdict-pill ${
+        score >= 15 ? "bull" : score <= -15 ? "bear" : "neut"
+      }`;
+    }
+    if (dom.quantRegime) {
+      dom.quantRegime.textContent = data.regime || "--";
+    }
+    if (dom.quantScoreBar) {
+      const pct = Math.max(0, Math.min(100, ((score + 100) / 200) * 100));
+      dom.quantScoreBar.style.width = `${pct.toFixed(1)}%`;
+      dom.quantScoreBar.className = `score-bar-fill ${
+        score >= 15 ? "bull" : score <= -15 ? "bear" : ""
+      }`;
+    }
+    if (dom.quantVotes && data.signal_breakdown) {
+      const b = data.signal_breakdown;
+      dom.quantVotes.textContent = `Bull: ${b.bullish} · Bear: ${b.bearish} · Neut/Info: ${b.neutral_or_info}`;
+    }
+    const rp = data.risk_plan || {};
+    if (dom.qrBias) dom.qrBias.textContent = rp.bias || "--";
+    if (dom.qrEntry) dom.qrEntry.textContent = formatPrice(rp.entry_reference, data.symbol);
+    if (dom.qrSl) dom.qrSl.textContent = formatPrice(rp.stop_loss_1_5_atr, data.symbol);
+    if (dom.qrTp1) dom.qrTp1.textContent = formatPrice(rp.take_profit_1_2_atr, data.symbol);
+    if (dom.qrTp2) dom.qrTp2.textContent = formatPrice(rp.take_profit_2_3_atr, data.symbol);
+    if (dom.qrSr) {
+      dom.qrSr.textContent = `${formatPrice(rp.support_s1, data.symbol)} / ${formatPrice(
+        rp.resistance_r1,
+        data.symbol
+      )}`;
+    }
+    setQuantStatus("");
+    renderQuantFormulas();
+  }
+
+  async function loadQuantAnalysis(symbol = state.symbol, timeframe = state.timeframe) {
+    if (!state.quantOpen) return;
+    if (dom.quantSubtitle) {
+      dom.quantSubtitle.textContent = `${symbol} · ${timeframe} · calculating 60 formulas...`;
+    }
+    setQuantStatus("");
+    try {
+      const signal = state.abortController ? state.abortController.signal : undefined;
+      const res = await fetch(
+        `/api/quant/${encodeURIComponent(symbol)}?timeframe=${encodeURIComponent(
+          timeframe
+        )}&count=300`,
+        { signal }
+      );
+      const payload = await res.json();
+      if (symbol !== state.symbol || timeframe !== state.timeframe) return;
+      if (!res.ok) {
+        setQuantStatus(payload?.detail || `Quant engine unavailable (HTTP ${res.status})`);
+        state.quantData = null;
+        renderQuantFormulas();
+        return;
+      }
+      renderQuantPanel(payload);
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      setQuantStatus(`Quant calculation failed: ${err.message || "Network error"}`);
+    }
+  }
+
+  function setQuantDrawerOpen(open) {
+    state.quantOpen = Boolean(open);
+    if (dom.quantDrawer) {
+      dom.quantDrawer.classList.toggle("hidden", !state.quantOpen);
+    }
+    if (dom.quantToggleBtn) {
+      dom.quantToggleBtn.classList.toggle("active", state.quantOpen);
+      dom.quantToggleBtn.setAttribute("aria-expanded", String(state.quantOpen));
+    }
+    if (state.quantOpen) {
+      loadQuantAnalysis(state.symbol, state.timeframe);
+    }
+  }
+
   async function switchMarket(nextSymbol, nextTimeframe) {
     state.symbol = nextSymbol;
     state.timeframe = nextTimeframe;
@@ -674,6 +954,8 @@
     state.candles = [];
     state.lastCandle = null;
     state.lastMid = null;
+    state.loadingHistory = false;
+    state.hasMoreHistory = true;
     state.crosshairActive = false;
     state.wsAttempt = 0;
 
@@ -682,9 +964,14 @@
     dom.quoteMid.textContent = "--";
     dom.quoteSpread.textContent = "--";
     updateLegend(null);
+    updateHistoryBadge();
     showNotice("");
     syncActiveSelectors();
     recreateCandleSeries(nextSymbol);
+
+    if (state.quantOpen) {
+      loadQuantAnalysis(nextSymbol, nextTimeframe);
+    }
 
     if (nextSymbol === "BTCUSD") {
       pollLivePrice("BTCUSD", token);
@@ -753,6 +1040,31 @@
     });
 
     dom.copyMcpBtn.addEventListener("click", copyMcpLink);
+
+    if (dom.quantToggleBtn) {
+      dom.quantToggleBtn.addEventListener("click", () => {
+        setQuantDrawerOpen(!state.quantOpen);
+      });
+    }
+    if (dom.quantCloseBtn) {
+      dom.quantCloseBtn.addEventListener("click", () => {
+        setQuantDrawerOpen(false);
+      });
+    }
+    if (dom.quantRefreshBtn) {
+      dom.quantRefreshBtn.addEventListener("click", () => {
+        loadQuantAnalysis(state.symbol, state.timeframe);
+      });
+    }
+    dom.quantCatTabs.forEach((tab) => {
+      tab.addEventListener("click", () => {
+        state.quantCategory = tab.dataset.cat || "ALL";
+        dom.quantCatTabs.forEach((t) =>
+          t.classList.toggle("active", t === tab)
+        );
+        renderQuantFormulas();
+      });
+    });
   }
 
   function bootstrap() {

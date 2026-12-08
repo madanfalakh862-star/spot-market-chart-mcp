@@ -20,6 +20,7 @@ from config import (
     normalize_symbol,
     normalize_timeframe,
 )
+from quant_engine import compute_quant_analysis
 
 _PREFERRED_SPREAD_PROFILES: tuple[str, ...] = ("prime", "elite", "premium", "standard")
 
@@ -158,8 +159,8 @@ class MarketDataService:
         self._external_client = http_client
         self._owned_client: httpx.AsyncClient | None = None
         self.cache_ttl = float(cache_ttl)
-        self._candle_cache: dict[tuple[str, str], dict[str, Any]] = {}
-        self._cache_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._candle_cache: dict[tuple[str, str, int | None], dict[str, Any]] = {}
+        self._cache_locks: dict[tuple[str, str, int | None], asyncio.Lock] = {}
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._external_client is not None:
@@ -177,7 +178,7 @@ class MarketDataService:
             await self._owned_client.aclose()
             self._owned_client = None
 
-    def _lock_for(self, key: tuple[str, str]) -> asyncio.Lock:
+    def _lock_for(self, key: tuple[str, str, int | None]) -> asyncio.Lock:
         lock = self._cache_locks.get(key)
         if lock is None:
             lock = asyncio.Lock()
@@ -269,62 +270,114 @@ class MarketDataService:
         }
 
     async def _fetch_binance_candles(
-        self, symbol: str, timeframe: str, count: int
+        self,
+        symbol: str,
+        timeframe: str,
+        count: int,
+        before: int | None = None,
     ) -> dict[str, Any]:
         cfg = SYMBOLS[symbol]
         tf_cfg = TIMEFRAMES[timeframe]
-        limit = min(max(int(count), 1), 1000)
-        raw_klines, host = await self._binance_get(
-            "/api/v3/klines",
-            {
-                "symbol": cfg["binance_symbol"],
-                "interval": tf_cfg["binance"],
-                "limit": limit,
-            },
-        )
-        if not isinstance(raw_klines, list):
-            raise MarketDataError(f"Binance klines returned invalid format for {symbol}.")
+        target = min(max(int(count), 1), 5000)
 
         by_time: dict[int, dict[str, Any]] = {}
-        for row in raw_klines:
-            if not isinstance(row, (list, tuple)) or len(row) < 6:
-                continue
-            try:
-                t = int(row[0]) // 1000
-                by_time[t] = {
-                    "time": t,
-                    "open": float(row[1]),
-                    "high": float(row[2]),
-                    "low": float(row[3]),
-                    "close": float(row[4]),
-                    "volume": float(row[5]),
-                }
-            except (TypeError, ValueError):
-                continue
+        cursor_end_ms: int | None = ((int(before) - 1) * 1000) if before is not None else None
+        last_host = "data-api.binance.vision"
+        pages = 0
+        max_pages = 5
 
-        candles = [by_time[t] for t in sorted(by_time.keys())][-limit:]
+        while len(by_time) < target and pages < max_pages:
+            remaining = target - len(by_time)
+            page_limit = min(remaining, 1000)
+            params: dict[str, Any] = {
+                "symbol": cfg["binance_symbol"],
+                "interval": tf_cfg["binance"],
+                "limit": page_limit,
+            }
+            if cursor_end_ms is not None:
+                params["endTime"] = cursor_end_ms
+
+            raw_klines, host = await self._binance_get("/api/v3/klines", params)
+            last_host = host
+            if not isinstance(raw_klines, list):
+                raise MarketDataError(
+                    f"Binance klines returned invalid format for {symbol}."
+                )
+            if not raw_klines:
+                break
+
+            oldest_ms: int | None = None
+            added = 0
+            for row in raw_klines:
+                if not isinstance(row, (list, tuple)) or len(row) < 6:
+                    continue
+                try:
+                    open_ms = int(row[0])
+                    t = open_ms // 1000
+                    if before is not None and t >= int(before):
+                        continue
+                    if oldest_ms is None or open_ms < oldest_ms:
+                        oldest_ms = open_ms
+                    if t not in by_time:
+                        added += 1
+                    by_time[t] = {
+                        "time": t,
+                        "open": float(row[1]),
+                        "high": float(row[2]),
+                        "low": float(row[3]),
+                        "close": float(row[4]),
+                        "volume": float(row[5]),
+                    }
+                except (TypeError, ValueError):
+                    continue
+
+            pages += 1
+            if len(raw_klines) < page_limit or oldest_ms is None or added == 0:
+                break
+            cursor_end_ms = oldest_ms - 1
+
+        candles = [by_time[t] for t in sorted(by_time.keys())][-target:]
         if not candles:
+            if before is not None:
+                return {
+                    "symbol": symbol,
+                    "timeframe": timeframe,
+                    "count": 0,
+                    "has_more": False,
+                    "source": f"Binance Public API ({last_host.replace('https://', '')})",
+                    "cached": False,
+                    "cache_ttl_seconds": 0,
+                    "synced_with_live": False,
+                    "live_price": None,
+                    "live_bid": None,
+                    "live_ask": None,
+                    "candles": [],
+                }
             raise MarketDataError(f"Binance returned zero valid candles for {symbol}.")
 
         live_price = candles[-1]["close"]
         live_bid = None
         live_ask = None
-        try:
-            quote = await self._fetch_binance_price(symbol)
-            live_price = quote["mid"]
-            live_bid = quote["bid"]
-            live_ask = quote["ask"]
-        except MarketDataError:
-            pass
+        synced = False
+        if before is None:
+            try:
+                quote = await self._fetch_binance_price(symbol)
+                live_price = quote["mid"]
+                live_bid = quote["bid"]
+                live_ask = quote["ask"]
+                synced = True
+            except MarketDataError:
+                synced = False
 
         return {
             "symbol": symbol,
             "timeframe": timeframe,
             "count": len(candles),
-            "source": f"Binance Public API ({host.replace('https://', '')})",
+            "has_more": len(candles) >= min(target, 20),
+            "source": f"Binance Public API ({last_host.replace('https://', '')})",
             "cached": False,
             "cache_ttl_seconds": 0,
-            "synced_with_live": True,
+            "synced_with_live": synced,
             "live_price": live_price,
             "live_bid": live_bid,
             "live_ask": live_ask,
@@ -332,17 +385,23 @@ class MarketDataService:
         }
 
     async def _fetch_twelvedata_candles(
-        self, symbol: str, timeframe: str, count: int
+        self,
+        symbol: str,
+        timeframe: str,
+        count: int,
+        before: int | None = None,
     ) -> dict[str, Any]:
         cfg = SYMBOLS[symbol]
         tf_cfg = TIMEFRAMES[timeframe]
-        cache_key = (symbol, timeframe)
+        before_key = int(before) if before is not None else None
+        cache_key = (symbol, timeframe, before_key)
+        effective_ttl = 300.0 if before_key is not None else self.cache_ttl
         now_mono = time.monotonic()
 
         cached_entry = self._candle_cache.get(cache_key)
         cache_hit = (
             cached_entry is not None
-            and (now_mono - cached_entry["fetched_at"]) < self.cache_ttl
+            and (now_mono - cached_entry["fetched_at"]) < effective_ttl
             and cached_entry["fetched_outputsize"] >= count
         )
 
@@ -352,7 +411,7 @@ class MarketDataService:
                 cached_entry = self._candle_cache.get(cache_key)
                 if (
                     cached_entry is not None
-                    and (now_mono - cached_entry["fetched_at"]) < self.cache_ttl
+                    and (now_mono - cached_entry["fetched_at"]) < effective_ttl
                     and cached_entry["fetched_outputsize"] >= count
                 ):
                     cache_hit = True
@@ -364,17 +423,26 @@ class MarketDataService:
                             status_code=503,
                         )
 
-                    fetch_size = min(max(int(count), 150), 500)
+                    fetch_size = min(max(int(count), 150), 5000)
+                    params: dict[str, Any] = {
+                        "symbol": cfg["twelvedata_symbol"],
+                        "interval": tf_cfg["twelvedata"],
+                        "outputsize": fetch_size,
+                        "timezone": "UTC",
+                    }
+                    if before_key is not None:
+                        end_dt = datetime.fromtimestamp(before_key - 1, tz=timezone.utc)
+                        params["end_date"] = (
+                            end_dt.strftime("%Y-%m-%d")
+                            if timeframe == "D1"
+                            else end_dt.strftime("%Y-%m-%d %H:%M:%S")
+                        )
+
                     client = self._get_client()
                     try:
                         resp = await client.get(
                             f"{TWELVEDATA_BASE_URL}/time_series",
-                            params={
-                                "symbol": cfg["twelvedata_symbol"],
-                                "interval": tf_cfg["twelvedata"],
-                                "outputsize": fetch_size,
-                                "timezone": "UTC",
-                            },
+                            params=params,
                             headers={"Authorization": f"apikey {api_key}"},
                         )
                     except httpx.HTTPError as exc:
@@ -416,6 +484,21 @@ class MarketDataService:
 
                     raw_values = payload.get("values")
                     if not isinstance(raw_values, list) or not raw_values:
+                        if before_key is not None:
+                            return {
+                                "symbol": symbol,
+                                "timeframe": timeframe,
+                                "count": 0,
+                                "has_more": False,
+                                "source": "Twelve Data API",
+                                "cached": False,
+                                "cache_ttl_seconds": effective_ttl,
+                                "synced_with_live": False,
+                                "live_price": None,
+                                "live_bid": None,
+                                "live_ask": None,
+                                "candles": [],
+                            }
                         raise MarketDataError(
                             f"Twelve Data returned no OHLC values for {symbol} ({timeframe}).",
                             status_code=502,
@@ -427,6 +510,8 @@ class MarketDataService:
                             continue
                         try:
                             ts = _parse_twelvedata_datetime(item["datetime"])
+                            if before_key is not None and ts >= before_key:
+                                continue
                             vol_raw = item.get("volume")
                             volume = float(vol_raw) if vol_raw not in (None, "") else 0.0
                             by_time[ts] = {
@@ -442,6 +527,21 @@ class MarketDataService:
 
                     sorted_candles = [by_time[t] for t in sorted(by_time.keys())]
                     if not sorted_candles:
+                        if before_key is not None:
+                            return {
+                                "symbol": symbol,
+                                "timeframe": timeframe,
+                                "count": 0,
+                                "has_more": False,
+                                "source": "Twelve Data API",
+                                "cached": False,
+                                "cache_ttl_seconds": effective_ttl,
+                                "synced_with_live": False,
+                                "live_price": None,
+                                "live_bid": None,
+                                "live_ask": None,
+                                "candles": [],
+                            }
                         raise MarketDataError(
                             f"Twelve Data returned zero parseable candles for {symbol}."
                         )
@@ -461,28 +561,34 @@ class MarketDataService:
         live_bid: float | None = None
         live_ask: float | None = None
 
-        try:
-            live_quote = await self._fetch_swissquote_price(symbol)
-            live_mid = live_quote["mid"]
-            live_bid = live_quote["bid"]
-            live_ask = live_quote["ask"]
-            live_price = live_mid
-            if candles:
-                last = candles[-1]
-                last["close"] = live_mid
-                last["high"] = max(last["high"], live_mid)
-                last["low"] = min(last["low"], live_mid)
-                synced_with_live = True
-        except MarketDataError:
-            synced_with_live = False
+        if before_key is None:
+            try:
+                live_quote = await self._fetch_swissquote_price(symbol)
+                live_mid = live_quote["mid"]
+                live_bid = live_quote["bid"]
+                live_ask = live_quote["ask"]
+                live_price = live_mid
+                if candles:
+                    last = candles[-1]
+                    last["close"] = live_mid
+                    last["high"] = max(last["high"], live_mid)
+                    last["low"] = min(last["low"], live_mid)
+                    synced_with_live = True
+            except MarketDataError:
+                synced_with_live = False
 
         return {
             "symbol": symbol,
             "timeframe": timeframe,
             "count": len(candles),
-            "source": "Twelve Data API + Swissquote Live Sync",
+            "has_more": len(candles) >= min(count, 20),
+            "source": (
+                "Twelve Data API (Historical)"
+                if before_key is not None
+                else "Twelve Data API + Swissquote Live Sync"
+            ),
             "cached": cache_hit,
-            "cache_ttl_seconds": self.cache_ttl,
+            "cache_ttl_seconds": effective_ttl,
             "synced_with_live": synced_with_live,
             "live_price": live_price,
             "live_bid": live_bid,
@@ -499,19 +605,108 @@ class MarketDataService:
         return await self._fetch_binance_price(norm_symbol)
 
     async def get_candles(
-        self, symbol: str, timeframe: str = "M15", count: int = 100
+        self,
+        symbol: str,
+        timeframe: str = "M15",
+        count: int = 1000,
+        before: int | None = None,
     ) -> dict[str, Any]:
-        """Return chronological OHLC candles synced with live price for the given pair."""
+        """Return chronological OHLC candles (up to 5000 bars) with optional historical pagination."""
         norm_symbol = normalize_symbol(symbol)
         norm_tf = normalize_timeframe(timeframe)
-        clamped_count = min(max(int(count), 1), 500)
+        clamped_count = min(max(int(count), 1), 5000)
 
         source = SYMBOLS[norm_symbol]["candle_source"]
         if source == "twelvedata":
             return await self._fetch_twelvedata_candles(
-                norm_symbol, norm_tf, clamped_count
+                norm_symbol, norm_tf, clamped_count, before=before
             )
-        return await self._fetch_binance_candles(norm_symbol, norm_tf, clamped_count)
+        return await self._fetch_binance_candles(
+            norm_symbol, norm_tf, clamped_count, before=before
+        )
+
+    async def get_quant_analysis(
+        self,
+        symbol: str,
+        timeframe: str = "H1",
+        count: int = 300,
+    ) -> dict[str, Any]:
+        """Run the 60-formula quantitative engine on live-synced OHLC candles."""
+        norm_symbol = normalize_symbol(symbol)
+        norm_tf = normalize_timeframe(timeframe)
+        lookback = min(max(int(count), 50), 2000)
+
+        candle_payload = await self.get_candles(
+            norm_symbol, timeframe=norm_tf, count=lookback
+        )
+        candles = candle_payload.get("candles") or []
+        decimals = SYMBOLS[norm_symbol]["decimals"]
+        report = compute_quant_analysis(
+            symbol=norm_symbol,
+            timeframe=norm_tf,
+            candles=candles,
+            decimals=decimals,
+        )
+        report["source"] = candle_payload.get("source")
+        report["synced_with_live"] = candle_payload.get("synced_with_live", False)
+        report["live_bid"] = candle_payload.get("live_bid")
+        report["live_ask"] = candle_payload.get("live_ask")
+        return report
+
+    async def get_multi_timeframe_analysis(self, symbol: str) -> dict[str, Any]:
+        """Run 60-formula quantitative confluence across M15, H1, H4, and D1."""
+        norm_symbol = normalize_symbol(symbol)
+        tfs = ("M15", "H1", "H4", "D1")
+        results = await asyncio.gather(
+            *(self.get_quant_analysis(norm_symbol, timeframe=tf, count=250) for tf in tfs),
+            return_exceptions=True,
+        )
+
+        summary_by_tf: dict[str, Any] = {}
+        errors: dict[str, str] = {}
+        scores: list[float] = []
+        for tf, res in zip(tfs, results):
+            if isinstance(res, Exception):
+                errors[tf] = getattr(res, "detail", str(res))
+            else:
+                score = float(res["composite_score"])
+                scores.append(score)
+                # Extract key headline metrics for compact multi-TF matrix
+                fmap = {f["key"]: f["value"] for f in res["formulas"]}
+                summary_by_tf[tf] = {
+                    "composite_score": res["composite_score"],
+                    "signal": res["signal"],
+                    "regime": res["regime"],
+                    "last_price": res["last_price"],
+                    "rsi_14": fmap.get("RSI_14"),
+                    "adx_14": fmap.get("ADX_14"),
+                    "hurst_exponent": fmap.get("HURST_EXPONENT"),
+                    "atr_pct": fmap.get("ATR_PCT"),
+                    "zscore_20": fmap.get("ZSCORE_20"),
+                    "risk_plan": res["risk_plan"],
+                }
+
+        avg_score = round(sum(scores) / len(scores), 1) if scores else 0.0
+        if avg_score >= 40:
+            confluence = "STRONG BULLISH CONFLUENCE"
+        elif avg_score >= 15:
+            confluence = "BULLISH BIAS"
+        elif avg_score <= -40:
+            confluence = "STRONG BEARISH CONFLUENCE"
+        elif avg_score <= -15:
+            confluence = "BEARISH BIAS"
+        else:
+            confluence = "MIXED / NEUTRAL CONFLUENCE"
+
+        return {
+            "symbol": norm_symbol,
+            "formula_count_per_timeframe": 60,
+            "timeframes_analyzed": list(summary_by_tf.keys()),
+            "average_composite_score": avg_score,
+            "confluence_verdict": confluence,
+            "timeframes": summary_by_tf,
+            "errors": errors,
+        }
 
     async def get_multi_market_overview(self) -> dict[str, Any]:
         """Concurrently fetch live prices across all supported Spot symbols."""

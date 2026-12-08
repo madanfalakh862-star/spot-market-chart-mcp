@@ -86,13 +86,42 @@ async def api_live_price(symbol: str) -> dict[str, Any]:
 async def api_candles(
     symbol: str,
     timeframe: str = Query(default="M15"),
-    count: int = Query(default=150, ge=1, le=500),
+    count: int = Query(default=1000, ge=1, le=5000),
+    before: int | None = Query(default=None, ge=1),
 ) -> dict[str, Any]:
-    """Return chronological OHLC candles synced with live market prices."""
+    """Return chronological OHLC candles (up to 5000 bars) with optional historical pagination."""
     try:
         return await market_service.get_candles(
+            symbol=symbol, timeframe=timeframe, count=count, before=before
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except MarketDataError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@app.get("/api/quant/{symbol}")
+async def api_quant(
+    symbol: str,
+    timeframe: str = Query(default="M15"),
+    count: int = Query(default=300, ge=50, le=2000),
+) -> dict[str, Any]:
+    """Run the 60-formula institutional quantitative bot engine for a symbol and timeframe."""
+    try:
+        return await market_service.get_quant_analysis(
             symbol=symbol, timeframe=timeframe, count=count
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except MarketDataError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@app.get("/api/quant/{symbol}/mtf")
+async def api_quant_mtf(symbol: str) -> dict[str, Any]:
+    """Run 60-formula quantitative confluence across M15, H1, H4, and D1."""
+    try:
+        return await market_service.get_multi_timeframe_analysis(symbol=symbol)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except MarketDataError as exc:
