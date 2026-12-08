@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Spot Market Terminal — Real-Time XAUUSD, Forex &amp; BTCUSD + MCP Server</title>
+  <meta
+    name="description"
+    content="Real-time institutional Spot XAUUSD (Swissquote + Twelve Data), major Forex pairs, and BTCUSD (Binance WebSocket) chart workstation with FastMCP Streamable HTTP server."
+  />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+  <script>
+    if (typeof window.LightweightCharts === "undefined") {
+      document.write(
+        '<script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"><\/script>'
+      );
+    }
+  </script>
+</head>
+<body>
+  <div class="terminal-shell">
+    <header class="topbar">
+      <div class="brand-cluster">
+        <div class="brand-mark" aria-hidden="true">Au</div>
+        <div class="brand-copy">
+          <h1 class="brand-title">Spot Market Terminal</h1>
+          <span class="brand-sub">True Spot XAUUSD &middot; Forex &middot; BTCUSD</span>
+        </div>
+      </div>
+
+      <div class="controls-cluster">
+        <label class="control-group" for="symbol-select">
+          <span class="control-label">Pair</span>
+          <select id="symbol-select" class="control-select" aria-label="Trading Pair">
+            <option value="XAUUSD" selected>XAUUSD — Gold Spot</option>
+            <option value="EURUSD">EURUSD — Euro / USD</option>
+            <option value="GBPUSD">GBPUSD — Pound / USD</option>
+            <option value="USDJPY">USDJPY — USD / Yen</option>
+            <option value="BTCUSD">BTCUSD — Bitcoin / USD</option>
+          </select>
+        </label>
+
+        <label class="control-group" for="timeframe-select">
+          <span class="control-label">Timeframe</span>
+          <select id="timeframe-select" class="control-select" aria-label="Chart Timeframe">
+            <option value="M1">M1</option>
+            <option value="M5">M5</option>
+            <option value="M15" selected>M15</option>
+            <option value="H1">H1</option>
+            <option value="H4">H4</option>
+            <option value="D1">D1</option>
+          </select>
+        </label>
+
+        <div class="tf-pills" role="group" aria-label="Quick Timeframes">
+          <button type="button" class="tf-pill" data-tf="M1">M1</button>
+          <button type="button" class="tf-pill" data-tf="M5">M5</button>
+          <button type="button" class="tf-pill active" data-tf="M15">M15</button>
+          <button type="button" class="tf-pill" data-tf="H1">H1</button>
+          <button type="button" class="tf-pill" data-tf="H4">H4</button>
+          <button type="button" class="tf-pill" data-tf="D1">D1</button>
+        </div>
+      </div>
+
+      <div class="quote-telemetry" aria-live="polite">
+        <div class="quote-metric">
+          <span class="metric-label">Bid</span>
+          <span id="quote-bid" class="metric-value mono">--</span>
+        </div>
+        <div class="quote-metric">
+          <span class="metric-label">Ask</span>
+          <span id="quote-ask" class="metric-value mono">--</span>
+        </div>
+        <div class="quote-metric highlight">
+          <span class="metric-label">Mid</span>
+          <span id="quote-mid" class="metric-value mono">--</span>
+        </div>
+        <div class="quote-metric">
+          <span class="metric-label">Spread</span>
+          <span id="quote-spread" class="metric-value mono muted">--</span>
+        </div>
+        <div class="status-badge" title="Active Live Quote Transport">
+          <span id="feed-dot" class="status-dot"></span>
+          <span id="feed-status" class="status-text">Connecting...</span>
+        </div>
+      </div>
+
+      <div class="mcp-widget">
+        <span class="mcp-label">MCP</span>
+        <code id="mcp-url-display" class="mcp-url mono">/ai/mcp</code>
+        <button id="copy-mcp-btn" type="button" class="copy-btn">Copy MCP Link</button>
+      </div>
+    </header>
+
+    <nav id="market-strip" class="market-strip" aria-label="Multi-Market Watchlist">
+      <button type="button" class="ticker-card active" data-symbol="XAUUSD">
+        <div class="ticker-head">
+          <span class="ticker-sym">XAUUSD</span>
+          <span class="ticker-tag">Spot Gold</span>
+        </div>
+        <div class="ticker-prices mono">
+          <span class="ticker-mid" data-field="mid">--</span>
+          <span class="ticker-ba" data-field="ba">-- / --</span>
+        </div>
+      </button>
+
+      <button type="button" class="ticker-card" data-symbol="EURUSD">
+        <div class="ticker-head">
+          <span class="ticker-sym">EURUSD</span>
+          <span class="ticker-tag">Forex</span>
+        </div>
+        <div class="ticker-prices mono">
+          <span class="ticker-mid" data-field="mid">--</span>
+          <span class="ticker-ba" data-field="ba">-- / --</span>
+        </div>
+      </button>
+
+      <button type="button" class="ticker-card" data-symbol="GBPUSD">
+        <div class="ticker-head">
+          <span class="ticker-sym">GBPUSD</span>
+          <span class="ticker-tag">Forex</span>
+        </div>
+        <div class="ticker-prices mono">
+          <span class="ticker-mid" data-field="mid">--</span>
+          <span class="ticker-ba" data-field="ba">-- / --</span>
+        </div>
+      </button>
+
+      <button type="button" class="ticker-card" data-symbol="USDJPY">
+        <div class="ticker-head">
+          <span class="ticker-sym">USDJPY</span>
+          <span class="ticker-tag">Forex</span>
+        </div>
+        <div class="ticker-prices mono">
+          <span class="ticker-mid" data-field="mid">--</span>
+          <span class="ticker-ba" data-field="ba">-- / --</span>
+        </div>
+      </button>
+
+      <button type="button" class="ticker-card" data-symbol="BTCUSD">
+        <div class="ticker-head">
+          <span class="ticker-sym">BTCUSD</span>
+          <span class="ticker-tag">Binance WS</span>
+        </div>
+        <div class="ticker-prices mono">
+          <span class="ticker-mid" data-field="mid">--</span>
+          <span class="ticker-ba" data-field="ba">-- / --</span>
+        </div>
+      </button>
+    </nav>
+
+    <main id="chart-wrapper" class="chart-stage">
+      <div id="ohlc-legend" class="ohlc-hud mono">
+        <div class="hud-pair">
+          <strong id="hud-symbol">XAUUSD</strong>
+          <span id="hud-tf" class="hud-tf">M15</span>
+          <span id="hud-source" class="hud-source">Swissquote + Twelve Data</span>
+        </div>
+        <div class="hud-ohlc">
+          <span>O <strong id="hud-o">--</strong></span>
+          <span>H <strong id="hud-h">--</strong></span>
+          <span>L <strong id="hud-l">--</strong></span>
+          <span>C <strong id="hud-c">--</strong></span>
+          <span id="hud-chg" class="hud-chg">--</span>
+          <span id="hud-time" class="hud-time">--</span>
+        </div>
+      </div>
+
+      <div id="chart-notice" class="chart-notice hidden" role="status">
+        <span id="chart-notice-text"></span>
+      </div>
+
+      <div id="chart-container" class="chart-canvas"></div>
+    </main>
+
+    <footer class="statusbar">
+      <div class="statusbar-left">
+        <span id="provenance-text">
+          Live Quotes: Swissquote Public Feed (2s) &middot; Candles: Twelve Data API (45s cache + live close sync)
+        </span>
+      </div>
+      <div class="statusbar-right mono">
+        <span>Tools: get_live_price &middot; get_candles &middot; get_multi_market_overview</span>
+        <span id="last-updated-text">Updated: --</span>
+      </div>
+    </footer>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
