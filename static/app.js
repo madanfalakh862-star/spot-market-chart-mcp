@@ -66,6 +66,7 @@
     symbol: "XAUUSD",
     timeframe: "M15",
     sessionToken: 0,
+    abortController: null,
     candles: [],
     lastCandle: null,
     lastMid: null,
@@ -158,6 +159,7 @@
 
   function updateQuoteUI(quote) {
     const sym = quote.symbol || state.symbol;
+    if (sym !== state.symbol) return;
     const prevMid = state.lastMid;
     state.lastMid = quote.mid;
 
@@ -256,22 +258,13 @@
       handleScale: true,
     });
 
-    const candleSeries = chart.addCandlestickSeries({
-      upColor: "#10b981",
-      downColor: "#ef4444",
-      borderUpColor: "#10b981",
-      borderDownColor: "#ef4444",
-      wickUpColor: "#10b981",
-      wickDownColor: "#ef4444",
-    });
-
     chart.subscribeCrosshairMove((param) => {
-      if (!param || !param.time) {
+      if (!param || !param.time || !state.candleSeries) {
         state.crosshairActive = false;
         updateLegend(state.lastCandle);
         return;
       }
-      const data = param.seriesData.get(candleSeries);
+      const data = param.seriesData.get(state.candleSeries);
       if (data) {
         state.crosshairActive = true;
         updateLegend(data);
@@ -292,27 +285,63 @@
     observer.observe(dom.chartContainer);
 
     state.chart = chart;
-    state.candleSeries = candleSeries;
+    state.candleSeries = null;
+    recreateCandleSeries(state.symbol);
   }
 
-  function applyChartPrecision(symbol) {
-    if (!state.candleSeries || !state.chart) return;
+  function forceAutoScale(fit = false) {
+    if (!state.chart) return;
+    state.chart.priceScale("right").applyOptions({
+      autoScale: true,
+      scaleMargins: { top: 0.12, bottom: 0.1 },
+    });
+    if (fit) {
+      state.chart.timeScale().fitContent();
+    }
+  }
+
+  function recreateCandleSeries(symbol) {
+    if (!state.chart) return;
+    if (state.candleSeries) {
+      try {
+        state.chart.removeSeries(state.candleSeries);
+      } catch (_) {
+        // ignore if already removed
+      }
+      state.candleSeries = null;
+    }
+
     const meta = SYMBOL_META[symbol] || { decimals: 2, minMove: 0.01 };
-    state.candleSeries.applyOptions({
+    state.candleSeries = state.chart.addCandlestickSeries({
+      upColor: "#10b981",
+      downColor: "#ef4444",
+      borderUpColor: "#10b981",
+      borderDownColor: "#ef4444",
+      wickUpColor: "#10b981",
+      wickDownColor: "#ef4444",
       priceFormat: {
         type: "price",
         precision: meta.decimals,
         minMove: meta.minMove,
       },
     });
+
     state.chart.timeScale().applyOptions({
       timeVisible: state.timeframe !== "D1",
       secondsVisible: state.timeframe === "M1",
     });
+    forceAutoScale(false);
   }
 
-  function applyLiveTickToSeries(midPrice, timestampSec) {
-    if (!state.candleSeries || midPrice === null || midPrice === undefined) return;
+  function applyLiveTickToSeries(midPrice, timestampSec, expectedSymbol = state.symbol) {
+    if (
+      !state.candleSeries ||
+      midPrice === null ||
+      midPrice === undefined ||
+      expectedSymbol !== state.symbol
+    ) {
+      return;
+    }
     const tfSec = TF_SECONDS[state.timeframe] || 900;
     const bucket = Math.floor(timestampSec / tfSec) * tfSec;
 
@@ -327,6 +356,7 @@
       state.candles = [seed];
       state.lastCandle = seed;
       state.candleSeries.setData(state.candles);
+      forceAutoScale(true);
       if (!state.crosshairActive) updateLegend(seed);
       return;
     }
@@ -364,6 +394,14 @@
   }
 
   function stopLiveTransports() {
+    if (state.abortController) {
+      try {
+        state.abortController.abort();
+      } catch (_) {
+        // ignore abort errors
+      }
+      state.abortController = null;
+    }
     if (state.pollTimerId) {
       window.clearInterval(state.pollTimerId);
       state.pollTimerId = null;
@@ -396,13 +434,15 @@
 
   async function loadCandles(symbol, timeframe, token, fit = true) {
     try {
+      const signal = state.abortController ? state.abortController.signal : undefined;
       const res = await fetch(
         `/api/candles/${encodeURIComponent(symbol)}?timeframe=${encodeURIComponent(
           timeframe
-        )}&count=180`
+        )}&count=180`,
+        { signal }
       );
       const payload = await res.json();
-      if (token !== state.sessionToken) return;
+      if (token !== state.sessionToken || symbol !== state.symbol) return;
 
       if (!res.ok) {
         const detail = payload?.detail || `HTTP ${res.status}`;
@@ -423,25 +463,25 @@
       state.lastCandle = bars[bars.length - 1];
       if (state.candleSeries) {
         state.candleSeries.setData(bars);
-        if (fit && state.chart) {
-          state.chart.timeScale().fitContent();
-        }
+        forceAutoScale(fit);
       }
       if (!state.crosshairActive) {
         updateLegend(state.lastCandle);
       }
       showNotice("");
     } catch (err) {
-      if (token !== state.sessionToken) return;
+      if (err && err.name === "AbortError") return;
+      if (token !== state.sessionToken || symbol !== state.symbol) return;
       showNotice(`Failed to load candles: ${err.message || "Network error"}`);
     }
   }
 
   async function pollLivePrice(symbol, token) {
     try {
-      const res = await fetch(`/api/price/${encodeURIComponent(symbol)}`);
+      const signal = state.abortController ? state.abortController.signal : undefined;
+      const res = await fetch(`/api/price/${encodeURIComponent(symbol)}`, { signal });
       const quote = await res.json();
-      if (token !== state.sessionToken) return;
+      if (token !== state.sessionToken || symbol !== state.symbol) return;
       if (!res.ok) {
         setStatus("error", `${symbol} feed error`);
         return;
@@ -451,15 +491,16 @@
       updateWatchlistCard(symbol, quote);
 
       const tsSec = Math.floor((quote.timestamp_ms || Date.now()) / 1000);
-      applyLiveTickToSeries(quote.mid, tsSec);
+      applyLiveTickToSeries(quote.mid, tsSec, symbol);
 
       if (symbol === "BTCUSD") {
         setStatus("live", "Binance REST");
       } else {
         setStatus("live", "Swissquote Live");
       }
-    } catch (_) {
-      if (token !== state.sessionToken) return;
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (token !== state.sessionToken || symbol !== state.symbol) return;
       setStatus("error", "Feed unreachable");
     }
   }
@@ -564,14 +605,20 @@
         if (state.lastCandle && bar.time < state.lastCandle.time) {
           return;
         }
-        if (!state.lastCandle || bar.time > state.lastCandle.time) {
+        const wasEmpty = !state.lastCandle;
+        if (wasEmpty || bar.time > state.lastCandle.time) {
           state.candles.push(bar);
         } else if (state.candles.length) {
           state.candles[state.candles.length - 1] = bar;
         }
         state.lastCandle = bar;
         if (state.candleSeries) {
-          state.candleSeries.update(bar);
+          if (wasEmpty) {
+            state.candleSeries.setData(state.candles);
+            forceAutoScale(true);
+          } else {
+            state.candleSeries.update(bar);
+          }
         }
         if (!state.crosshairActive) {
           updateLegend(bar);
@@ -623,6 +670,7 @@
     const token = state.sessionToken;
 
     stopLiveTransports();
+    state.abortController = new AbortController();
     state.candles = [];
     state.lastCandle = null;
     state.lastMid = null;
@@ -636,16 +684,12 @@
     updateLegend(null);
     showNotice("");
     syncActiveSelectors();
-    applyChartPrecision(nextSymbol);
-
-    if (state.candleSeries) {
-      state.candleSeries.setData([]);
-    }
+    recreateCandleSeries(nextSymbol);
 
     if (nextSymbol === "BTCUSD") {
+      pollLivePrice("BTCUSD", token);
       await loadCandles("BTCUSD", nextTimeframe, token, true);
       if (token !== state.sessionToken) return;
-      pollLivePrice("BTCUSD", token);
       connectBinanceWs(nextTimeframe, token);
     } else {
       startSwissquoteFeed(nextSymbol, nextTimeframe, token);
