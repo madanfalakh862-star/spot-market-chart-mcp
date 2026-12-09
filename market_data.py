@@ -59,6 +59,50 @@ def _parse_twelvedata_datetime(raw_dt: str) -> int:
     return int(dt.astimezone(timezone.utc).timestamp())
 
 
+def _is_fx_weekend_closed(ts: int, timeframe: str) -> bool:
+    """Return True if timestamp falls inside global Spot FX/Gold weekend closure."""
+    dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+    wd = dt.weekday()  # Mon=0 .. Fri=4, Sat=5, Sun=6
+    if timeframe == "D1":
+        return wd in (5, 6)
+    if wd == 5:
+        return True
+    if wd == 4 and dt.hour >= 22:
+        return True
+    if wd == 6 and dt.hour < 22:
+        return True
+    return False
+
+
+def _filter_closed_flat_bars(
+    candles: list[dict[str, Any]],
+    timeframe: str = "M15",
+    preserve_last_live: bool = True,
+) -> list[dict[str, Any]]:
+    """Filter weekend closed-market bars and flat bars (high == low) for FX/XAUUSD.
+
+    - Removes timestamps inside global Spot weekend closure (Fri 22:00 UTC – Sun 22:00 UTC,
+      and Sat/Sun daily bars on D1).
+    - Removes zero-range flat bars (`high == low`), except optionally the very last
+      currently forming live candle (`preserve_last_live=True`).
+    - Never applied to 24/7 crypto symbols like BTCUSD.
+    """
+    if not candles:
+        return candles
+
+    last_idx = len(candles) - 1
+    cleaned: list[dict[str, Any]] = []
+    for idx, c in enumerate(candles):
+        if _is_fx_weekend_closed(int(c["time"]), timeframe):
+            continue
+        is_flat = abs(float(c["high"]) - float(c["low"])) <= 1e-9
+        if is_flat and not (preserve_last_live and idx == last_idx):
+            continue
+        cleaned.append(c)
+
+    return cleaned if cleaned else candles
+
+
 def parse_swissquote_payload(payload: Any, symbol: str, decimals: int) -> dict[str, Any]:
     """Parse Swissquote bboquotes JSON payload into a normalized quote dict."""
     if not isinstance(payload, list) or not payload:
@@ -369,11 +413,14 @@ class MarketDataService:
             except MarketDataError:
                 synced = False
 
+        has_volume = any(float(c.get("volume", 0.0)) > 0.0 for c in candles)
         return {
             "symbol": symbol,
             "timeframe": timeframe,
             "count": len(candles),
             "has_more": len(candles) >= min(target, 20),
+            "has_volume": has_volume,
+            "volume_type": "real" if has_volume else "none",
             "source": f"Binance Public API ({last_host.replace('https://', '')})",
             "cached": False,
             "cache_ttl_seconds": 0,
@@ -402,7 +449,11 @@ class MarketDataService:
         cache_hit = (
             cached_entry is not None
             and (now_mono - cached_entry["fetched_at"]) < effective_ttl
-            and cached_entry["fetched_outputsize"] >= count
+            and (
+                len(cached_entry["candles"]) >= count
+                or cached_entry["fetched_outputsize"] >= 5000
+                or cached_entry["fetched_outputsize"] >= max(count + 80, int(count * 1.4))
+            )
         )
 
         if not cache_hit:
@@ -412,7 +463,11 @@ class MarketDataService:
                 if (
                     cached_entry is not None
                     and (now_mono - cached_entry["fetched_at"]) < effective_ttl
-                    and cached_entry["fetched_outputsize"] >= count
+                    and (
+                        len(cached_entry["candles"]) >= count
+                        or cached_entry["fetched_outputsize"] >= 5000
+                        or cached_entry["fetched_outputsize"] >= max(count + 80, int(count * 1.4))
+                    )
                 ):
                     cache_hit = True
                 else:
@@ -423,7 +478,8 @@ class MarketDataService:
                             status_code=503,
                         )
 
-                    fetch_size = min(max(int(count), 150), 5000)
+                    # Request extra buffer so requested `count` is still met after weekend/flat filtering
+                    fetch_size = min(max(int(count) + 80, int(count * 1.4), 220), 5000)
                     params: dict[str, Any] = {
                         "symbol": cfg["twelvedata_symbol"],
                         "interval": tf_cfg["twelvedata"],
@@ -439,6 +495,7 @@ class MarketDataService:
                         )
 
                     client = self._get_client()
+                    stale_entry = self._candle_cache.get(cache_key)
                     try:
                         resp = await client.get(
                             f"{TWELVEDATA_BASE_URL}/time_series",
@@ -446,113 +503,126 @@ class MarketDataService:
                             headers={"Authorization": f"apikey {api_key}"},
                         )
                     except httpx.HTTPError as exc:
-                        raise MarketDataError(
-                            f"Twelve Data request failed for {symbol}: {exc.__class__.__name__}"
-                        ) from exc
+                        if stale_entry is not None:
+                            cached_entry = stale_entry
+                            cache_hit = True
+                            resp = None
+                        else:
+                            raise MarketDataError(
+                                f"Twelve Data request failed for {symbol}: {exc.__class__.__name__}"
+                            ) from exc
 
-                    try:
-                        payload = resp.json()
-                    except ValueError:
-                        payload = None
-
-                    if resp.status_code != 200:
-                        msg = (
-                            payload.get("message")
-                            if isinstance(payload, dict) and payload.get("message")
-                            else f"HTTP {resp.status_code}"
-                        )
-                        if api_key and api_key in str(msg):
-                            msg = str(msg).replace(api_key, "[REDACTED]")
-                        upstream_status = 502 if resp.status_code >= 500 else resp.status_code
-                        raise MarketDataError(
-                            f"Twelve Data error for {symbol} ({timeframe}): {msg}",
-                            status_code=upstream_status,
-                        )
-
-                    if not isinstance(payload, dict) or payload.get("status") == "error":
-                        msg = (
-                            payload.get("message", "Unknown Twelve Data error")
-                            if isinstance(payload, dict)
-                            else "Invalid Twelve Data payload"
-                        )
-                        if api_key and api_key in str(msg):
-                            msg = str(msg).replace(api_key, "[REDACTED]")
-                        raise MarketDataError(
-                            f"Twelve Data API error for {symbol}: {msg}",
-                            status_code=502,
-                        )
-
-                    raw_values = payload.get("values")
-                    if not isinstance(raw_values, list) or not raw_values:
-                        if before_key is not None:
-                            return {
-                                "symbol": symbol,
-                                "timeframe": timeframe,
-                                "count": 0,
-                                "has_more": False,
-                                "source": "Twelve Data API",
-                                "cached": False,
-                                "cache_ttl_seconds": effective_ttl,
-                                "synced_with_live": False,
-                                "live_price": None,
-                                "live_bid": None,
-                                "live_ask": None,
-                                "candles": [],
-                            }
-                        raise MarketDataError(
-                            f"Twelve Data returned no OHLC values for {symbol} ({timeframe}).",
-                            status_code=502,
-                        )
-
-                    by_time: dict[int, dict[str, Any]] = {}
-                    for item in raw_values:
-                        if not isinstance(item, dict) or "datetime" not in item:
-                            continue
+                    if resp is not None:
                         try:
-                            ts = _parse_twelvedata_datetime(item["datetime"])
-                            if before_key is not None and ts >= before_key:
-                                continue
-                            vol_raw = item.get("volume")
-                            volume = float(vol_raw) if vol_raw not in (None, "") else 0.0
-                            by_time[ts] = {
-                                "time": ts,
-                                "open": float(item["open"]),
-                                "high": float(item["high"]),
-                                "low": float(item["low"]),
-                                "close": float(item["close"]),
-                                "volume": volume,
-                            }
-                        except (KeyError, TypeError, ValueError):
-                            continue
+                            payload = resp.json()
+                        except ValueError:
+                            payload = None
 
-                    sorted_candles = [by_time[t] for t in sorted(by_time.keys())]
-                    if not sorted_candles:
-                        if before_key is not None:
-                            return {
-                                "symbol": symbol,
-                                "timeframe": timeframe,
-                                "count": 0,
-                                "has_more": False,
-                                "source": "Twelve Data API",
-                                "cached": False,
-                                "cache_ttl_seconds": effective_ttl,
-                                "synced_with_live": False,
-                                "live_price": None,
-                                "live_bid": None,
-                                "live_ask": None,
-                                "candles": [],
-                            }
-                        raise MarketDataError(
-                            f"Twelve Data returned zero parseable candles for {symbol}."
-                        )
+                        if resp.status_code != 200 or not isinstance(payload, dict) or payload.get("status") == "error":
+                            if stale_entry is not None and stale_entry.get("candles"):
+                                cached_entry = stale_entry
+                                cache_hit = True
+                            else:
+                                msg = (
+                                    payload.get("message")
+                                    if isinstance(payload, dict) and payload.get("message")
+                                    else f"HTTP {resp.status_code}"
+                                )
+                                if api_key and api_key in str(msg):
+                                    msg = str(msg).replace(api_key, "[REDACTED]")
+                                upstream_status = (
+                                    502
+                                    if resp.status_code >= 500 or resp.status_code == 200
+                                    else resp.status_code
+                                )
+                                raise MarketDataError(
+                                    f"Twelve Data error for {symbol} ({timeframe}): {msg}",
+                                    status_code=upstream_status,
+                                )
+                        else:
+                            raw_values = payload.get("values")
+                            if not isinstance(raw_values, list) or not raw_values:
+                                if before_key is not None:
+                                    return {
+                                        "symbol": symbol,
+                                        "timeframe": timeframe,
+                                        "count": 0,
+                                        "has_more": False,
+                                        "has_volume": False,
+                                        "volume_type": "none",
+                                        "source": "Twelve Data API",
+                                        "cached": False,
+                                        "cache_ttl_seconds": effective_ttl,
+                                        "synced_with_live": False,
+                                        "live_price": None,
+                                        "live_bid": None,
+                                        "live_ask": None,
+                                        "candles": [],
+                                    }
+                                raise MarketDataError(
+                                    f"Twelve Data returned no OHLC values for {symbol} ({timeframe}).",
+                                    status_code=502,
+                                )
 
-                    cached_entry = {
-                        "fetched_at": time.monotonic(),
-                        "fetched_outputsize": fetch_size,
-                        "candles": sorted_candles,
-                    }
-                    self._candle_cache[cache_key] = cached_entry
-                    cache_hit = False
+                            by_time: dict[int, dict[str, Any]] = {}
+                            for item in raw_values:
+                                if not isinstance(item, dict) or "datetime" not in item:
+                                    continue
+                                try:
+                                    ts = _parse_twelvedata_datetime(item["datetime"])
+                                    if before_key is not None and ts >= before_key:
+                                        continue
+                                    vol_raw = item.get("volume")
+                                    volume = (
+                                        float(vol_raw)
+                                        if vol_raw not in (None, "")
+                                        else 0.0
+                                    )
+                                    by_time[ts] = {
+                                        "time": ts,
+                                        "open": float(item["open"]),
+                                        "high": float(item["high"]),
+                                        "low": float(item["low"]),
+                                        "close": float(item["close"]),
+                                        "volume": volume,
+                                    }
+                                except (KeyError, TypeError, ValueError):
+                                    continue
+
+                            sorted_candles = _filter_closed_flat_bars(
+                                [by_time[t] for t in sorted(by_time.keys())],
+                                timeframe=timeframe,
+                                preserve_last_live=(before_key is None),
+                            )
+                            if not sorted_candles:
+                                if before_key is not None:
+                                    return {
+                                        "symbol": symbol,
+                                        "timeframe": timeframe,
+                                        "count": 0,
+                                        "has_more": False,
+                                        "has_volume": False,
+                                        "volume_type": "none",
+                                        "source": "Twelve Data API",
+                                        "cached": False,
+                                        "cache_ttl_seconds": effective_ttl,
+                                        "synced_with_live": False,
+                                        "live_price": None,
+                                        "live_bid": None,
+                                        "live_ask": None,
+                                        "candles": [],
+                                    }
+                                raise MarketDataError(
+                                    f"Twelve Data returned zero parseable candles for {symbol}."
+                                )
+
+                            cached_entry = {
+                                "fetched_at": time.monotonic(),
+                                "fetched_outputsize": fetch_size,
+                                "candles": sorted_candles,
+                            }
+                            self._candle_cache[cache_key] = cached_entry
+                            cache_hit = False
 
         candles = [dict(c) for c in cached_entry["candles"][-count:]]
 
@@ -577,11 +647,15 @@ class MarketDataService:
             except MarketDataError:
                 synced_with_live = False
 
+        has_volume = any(float(c.get("volume", 0.0)) > 0.0 for c in candles)
+
         return {
             "symbol": symbol,
             "timeframe": timeframe,
             "count": len(candles),
             "has_more": len(candles) >= min(count, 20),
+            "has_volume": has_volume,
+            "volume_type": "real" if has_volume else "none",
             "source": (
                 "Twelve Data API (Historical)"
                 if before_key is not None
@@ -648,6 +722,8 @@ class MarketDataService:
             decimals=decimals,
         )
         report["source"] = candle_payload.get("source")
+        report["has_volume"] = candle_payload.get("has_volume", False)
+        report["volume_type"] = candle_payload.get("volume_type", "none")
         report["synced_with_live"] = candle_payload.get("synced_with_live", False)
         report["live_bid"] = candle_payload.get("live_bid")
         report["live_ask"] = candle_payload.get("live_ask")

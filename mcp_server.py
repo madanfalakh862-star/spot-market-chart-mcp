@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 
 from market_data import MarketDataError, market_service
 
@@ -13,10 +14,11 @@ mcp = FastMCP(
     instructions=(
         "Real-time Spot market data & institutional 60-formula quantitative analysis server. "
         "Provides true Spot XAUUSD, EURUSD, GBPUSD, and USDJPY live quotes from Swissquote Public Feed, "
-        "deep OHLC candles (M1, M5, M15, H1, H4, D1; up to 5000 bars with historical pagination) from "
-        "Twelve Data synchronized with live Swissquote prices, BTCUSD real-time data from Binance Public API, "
-        "and a 60-formula quantitative bot engine (get_quant_analysis & get_multi_timeframe_analysis). "
-        "Note: PAXG is rejected."
+        "clean OHLC candles (M1, M5, M15, H1, H4, D1; up to 5000 bars with historical pagination, "
+        "weekend/flat bars filtered for FX/XAUUSD, and explicit has_volume/volume_type metadata) from "
+        "Twelve Data synchronized with live Swissquote prices, 24/7 BTCUSD real-time data from Binance "
+        "Public API, and a 60-formula quantitative bot engine (get_quant_analysis & "
+        "get_multi_timeframe_analysis). Note: PAXG is rejected with MCP isError=true."
     ),
 )
 
@@ -30,9 +32,9 @@ async def get_live_price(symbol: str = "XAUUSD") -> dict[str, Any]:
     try:
         return await market_service.get_live_price(symbol)
     except ValueError as exc:
-        return {"error": str(exc), "symbol": symbol}
+        raise ToolError(str(exc)) from exc
     except MarketDataError as exc:
-        return {"error": exc.detail, "status_code": exc.status_code, "symbol": symbol}
+        raise ToolError(exc.detail) from exc
 
 
 @mcp.tool()
@@ -48,25 +50,22 @@ async def get_candles(
     Supported timeframes: M1, M5, M15, H1, H4, D1.
     Count range: 1 to 5000 candles. Optional `before` (Unix epoch seconds) fetches older history.
     """
+    if count < 1 or count > 5000:
+        raise ToolError(
+            f"Invalid count '{count}'. Count must be an integer between 1 and 5000."
+        )
+    if before is not None and before < 1:
+        raise ToolError(
+            f"Invalid before timestamp '{before}'. Must be a positive Unix epoch in seconds."
+        )
     try:
         return await market_service.get_candles(
             symbol=symbol, timeframe=timeframe, count=count, before=before
         )
     except ValueError as exc:
-        return {
-            "error": str(exc),
-            "symbol": symbol,
-            "timeframe": timeframe,
-            "candles": [],
-        }
+        raise ToolError(str(exc)) from exc
     except MarketDataError as exc:
-        return {
-            "error": exc.detail,
-            "status_code": exc.status_code,
-            "symbol": symbol,
-            "timeframe": timeframe,
-            "candles": [],
-        }
+        raise ToolError(exc.detail) from exc
 
 
 @mcp.tool()
@@ -83,20 +82,20 @@ async def get_quant_analysis(
 
     Supported symbols: XAUUSD, EURUSD, GBPUSD, USDJPY, BTCUSD.
     Supported timeframes: M1, M5, M15, H1, H4, D1.
+    Count range: 50 to 2000 candles.
     """
+    if count < 50 or count > 2000:
+        raise ToolError(
+            f"Invalid count '{count}'. Count for quant analysis must be between 50 and 2000."
+        )
     try:
         return await market_service.get_quant_analysis(
             symbol=symbol, timeframe=timeframe, count=count
         )
     except ValueError as exc:
-        return {"error": str(exc), "symbol": symbol, "timeframe": timeframe}
+        raise ToolError(str(exc)) from exc
     except MarketDataError as exc:
-        return {
-            "error": exc.detail,
-            "status_code": exc.status_code,
-            "symbol": symbol,
-            "timeframe": timeframe,
-        }
+        raise ToolError(exc.detail) from exc
 
 
 @mcp.tool()
@@ -105,6 +104,6 @@ async def get_multi_timeframe_analysis(symbol: str = "XAUUSD") -> dict[str, Any]
     try:
         return await market_service.get_multi_timeframe_analysis(symbol=symbol)
     except ValueError as exc:
-        return {"error": str(exc), "symbol": symbol}
+        raise ToolError(str(exc)) from exc
     except MarketDataError as exc:
-        return {"error": exc.detail, "status_code": exc.status_code, "symbol": symbol}
+        raise ToolError(exc.detail) from exc

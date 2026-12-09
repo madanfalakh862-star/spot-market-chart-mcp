@@ -401,6 +401,50 @@ def test_quant_engine_60_formulas_exact() -> None:
     assert len(non_null) == 60
 
 
+def test_filter_closed_flat_bars() -> None:
+    from datetime import datetime, timezone
+    from market_data import _filter_closed_flat_bars
+
+    def ts(s: str) -> int:
+        return int(datetime.strptime(s, "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp())
+
+    # 2026-12-04 is Friday, 2026-12-05 Saturday, 2026-12-06 Sunday
+    raw_h1 = [
+        {"time": ts("2026-12-04 21:00"), "open": 3770.0, "high": 3775.0, "low": 3768.0, "close": 3772.0},
+        # Fri 22:00 UTC -> weekend closed (must drop)
+        {"time": ts("2026-12-04 22:00"), "open": 3772.0, "high": 3773.0, "low": 3771.0, "close": 3772.0},
+        # Saturday -> weekend closed (must drop)
+        {"time": ts("2026-12-05 12:00"), "open": 3772.0, "high": 3772.0, "low": 3772.0, "close": 3772.0},
+        # Sunday 21:00 UTC -> still closed (must drop)
+        {"time": ts("2026-12-06 21:00"), "open": 3772.0, "high": 3772.0, "low": 3772.0, "close": 3772.0},
+        # Sunday 22:00 UTC -> market reopens (must keep)
+        {"time": ts("2026-12-06 22:00"), "open": 3772.5, "high": 3779.0, "low": 3771.0, "close": 3777.0},
+        # Historical mid-session flat bar (high == low, not last -> must drop)
+        {"time": ts("2026-12-07 01:00"), "open": 3777.0, "high": 3777.0, "low": 3777.0, "close": 3777.0},
+        # Current forming live candle that just opened flat (last bar -> must keep when preserve_last_live=True)
+        {"time": ts("2026-12-07 02:00"), "open": 3777.0, "high": 3777.0, "low": 3777.0, "close": 3777.0},
+    ]
+    cleaned_h1 = _filter_closed_flat_bars(raw_h1, timeframe="H1", preserve_last_live=True)
+    assert [c["time"] for c in cleaned_h1] == [
+        ts("2026-12-04 21:00"),
+        ts("2026-12-06 22:00"),
+        ts("2026-12-07 02:00"),
+    ]
+
+    # D1 weekend filter: drops Sat & Sun daily bars
+    raw_d1 = [
+        {"time": ts("2026-12-04 00:00"), "open": 3750.0, "high": 3780.0, "low": 3740.0, "close": 3772.0},
+        {"time": ts("2026-12-05 00:00"), "open": 3772.0, "high": 3773.0, "low": 3771.0, "close": 3772.0},
+        {"time": ts("2026-12-06 00:00"), "open": 3772.0, "high": 3772.0, "low": 3772.0, "close": 3772.0},
+        {"time": ts("2026-12-07 00:00"), "open": 3772.5, "high": 3795.0, "low": 3760.0, "close": 3790.0},
+    ]
+    cleaned_d1 = _filter_closed_flat_bars(raw_d1, timeframe="D1", preserve_last_live=True)
+    assert [c["time"] for c in cleaned_d1] == [
+        ts("2026-12-04 00:00"),
+        ts("2026-12-07 00:00"),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_twelvedata_historical_before_pagination(
     monkeypatch: pytest.MonkeyPatch,
@@ -506,6 +550,8 @@ async def test_fastmcp_streamable_http_end_to_end() -> None:
             btc_data = json.loads(btc_res.content[0].text)
             assert btc_data["symbol"] == "BTCUSD"
             assert len(btc_data["candles"]) == 5
+            assert btc_data["has_volume"] is True
+            assert btc_data["volume_type"] == "real"
 
             ov_res = await mcp_client.call_tool("get_multi_market_overview", {})
             ov_data = json.loads(ov_res.content[0].text)
@@ -519,6 +565,37 @@ async def test_fastmcp_streamable_http_end_to_end() -> None:
             assert quant_data["symbol"] == "BTCUSD"
             assert quant_data["formula_count"] == 60
             assert len(quant_data["formulas"]) == 60
+            assert quant_data["has_volume"] is True
+            assert quant_data["volume_type"] == "real"
+
+            # Audit v4.2.7: MCP protocol must return isError=True on PAXG and invalid params
+            paxg_price = await mcp_client.call_tool(
+                "get_live_price", {"symbol": "PAXG"}, raise_on_error=False
+            )
+            assert paxg_price.is_error is True
+            assert "PAXG" in paxg_price.content[0].text
+
+            paxg_candles = await mcp_client.call_tool(
+                "get_candles",
+                {"symbol": "PAXG", "timeframe": "M15", "count": 50},
+                raise_on_error=False,
+            )
+            assert paxg_candles.is_error is True
+            assert "PAXG" in paxg_candles.content[0].text
+
+            bad_tf = await mcp_client.call_tool(
+                "get_candles",
+                {"symbol": "BTCUSD", "timeframe": "W1", "count": 10},
+                raise_on_error=False,
+            )
+            assert bad_tf.is_error is True
+
+            bad_count = await mcp_client.call_tool(
+                "get_candles",
+                {"symbol": "BTCUSD", "timeframe": "M15", "count": 0},
+                raise_on_error=False,
+            )
+            assert bad_count.is_error is True
     finally:
         proc.terminate()
         try:

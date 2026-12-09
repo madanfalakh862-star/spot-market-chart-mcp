@@ -384,6 +384,7 @@
     const bucket = Math.floor(timestampSec / tfSec) * tfSec;
 
     if (!state.lastCandle) {
+      if (!state.candlesAttempted) return;
       const seed = {
         time: bucket,
         open: midPrice,
@@ -399,7 +400,8 @@
       return;
     }
 
-    if (bucket > state.lastCandle.time) {
+    const gapSec = bucket - state.lastCandle.time;
+    if (gapSec > 0 && gapSec <= tfSec * 2) {
       const prevClose = state.lastCandle.close;
       const nextBar = {
         time: bucket,
@@ -559,6 +561,10 @@
       if (err && err.name === "AbortError") return;
       if (token !== state.sessionToken || symbol !== state.symbol) return;
       showNotice(`Failed to load candles: ${err.message || "Network error"}`);
+    } finally {
+      if (token === state.sessionToken) {
+        state.candlesAttempted = true;
+      }
     }
   }
 
@@ -954,6 +960,7 @@
     state.candles = [];
     state.lastCandle = null;
     state.lastMid = null;
+    state.candlesAttempted = false;
     state.loadingHistory = false;
     state.hasMoreHistory = true;
     state.crosshairActive = false;
