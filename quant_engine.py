@@ -1,15 +1,14 @@
-"""Institutional Quantitative Analysis Engine (60 mathematical/statistical formulas).
+"""Institutional Quantitative Analysis Engine (60 formulas + Regime-Adaptive Scoring,
+Market Structure, No-Lookahead Walk-Forward Backtester, Position Sizing, & Correlation).
 
 Pure-Python implementation using only the standard library (`math`) so it runs in
-milliseconds with minimal memory footprint on lightweight cloud containers.
+milliseconds with minimal memory footprint (<120 MB RAM) on lightweight cloud containers.
 """
 
 from __future__ import annotations
 
 import math
 from typing import Any
-
-from config import TIMEFRAMES
 
 _BARS_PER_YEAR: dict[str, float] = {
     "M1": 252.0 * 24.0 * 60.0,
@@ -18,6 +17,14 @@ _BARS_PER_YEAR: dict[str, float] = {
     "H1": 252.0 * 24.0,
     "H4": 252.0 * 6.0,
     "D1": 252.0,
+}
+
+_CONTRACT_SPECS: dict[str, dict[str, Any]] = {
+    "XAUUSD": {"contract_size": 100.0, "quote_currency": "USD", "unit_label": "oz", "min_lot": 0.01},
+    "EURUSD": {"contract_size": 100_000.0, "quote_currency": "USD", "unit_label": "EUR", "min_lot": 0.01},
+    "GBPUSD": {"contract_size": 100_000.0, "quote_currency": "USD", "unit_label": "GBP", "min_lot": 0.01},
+    "USDJPY": {"contract_size": 100_000.0, "quote_currency": "JPY", "unit_label": "USD", "min_lot": 0.01},
+    "BTCUSD": {"contract_size": 1.0, "quote_currency": "USD", "unit_label": "BTC", "min_lot": 0.001},
 }
 
 
@@ -68,20 +75,32 @@ def _wma_series(values: list[float], period: int) -> list[float | None]:
     return out
 
 
-def _hma_last(values: list[float], period: int) -> float | None:
+def _hma_series(values: list[float], period: int) -> list[float | None]:
+    n = len(values)
+    out: list[float | None] = [None] * n
     half = max(1, period // 2)
     sqrt_p = max(1, int(round(math.sqrt(period))))
     wma_half = _wma_series(values, half)
     wma_full = _wma_series(values, period)
-    diff = [
-        2.0 * h - f
-        for h, f in zip(wma_half, wma_full)
-        if h is not None and f is not None
-    ]
-    if len(diff) < sqrt_p:
-        return None
-    hma = _wma_series(diff, sqrt_p)
-    return hma[-1]
+
+    diff_vals: list[float] = []
+    diff_indices: list[int] = []
+    for idx, (h, f) in enumerate(zip(wma_half, wma_full)):
+        if h is not None and f is not None:
+            diff_vals.append(2.0 * h - f)
+            diff_indices.append(idx)
+
+    if len(diff_vals) < sqrt_p:
+        return out
+    hma_vals = _wma_series(diff_vals, sqrt_p)
+    for orig_idx, val in zip(diff_indices, hma_vals):
+        out[orig_idx] = val
+    return out
+
+
+def _hma_last(values: list[float], period: int) -> float | None:
+    series = _hma_series(values, period)
+    return series[-1] if series else None
 
 
 def _dema_last(values: list[float], period: int) -> float | None:
@@ -93,6 +112,26 @@ def _dema_last(values: list[float], period: int) -> float | None:
     if ema2[-1] is None:
         return None
     return 2.0 * valid1[-1] - ema2[-1]
+
+
+def _std_series(values: list[float], period: int) -> list[float | None]:
+    n = len(values)
+    out: list[float | None] = [None] * n
+    if period <= 1 or n < period:
+        return out
+    s = sum(values[:period])
+    s2 = sum(x * x for x in values[:period])
+    var = max(0.0, (s2 / period) - (s / period) ** 2)
+    out[period - 1] = math.sqrt(var)
+    for i in range(period, n):
+        old_v = values[i - period]
+        new_v = values[i]
+        s += new_v - old_v
+        s2 += new_v * new_v - old_v * old_v
+        mean = s / period
+        var = max(0.0, (s2 / period) - mean * mean)
+        out[i] = math.sqrt(var)
+    return out
 
 
 def _std_last(values: list[float], period: int) -> float | None:
@@ -153,12 +192,16 @@ def _wilder_smooth(values: list[float], period: int) -> list[float | None]:
     return out
 
 
-def _adx_di(
+def _adx_di_series(
     highs: list[float], lows: list[float], closes: list[float], period: int = 14
-) -> tuple[float | None, float | None, float | None]:
+) -> tuple[list[float | None], list[float | None], list[float | None]]:
     n = len(closes)
+    adx_out: list[float | None] = [None] * n
+    pdi_out: list[float | None] = [None] * n
+    mdi_out: list[float | None] = [None] * n
     if n < period * 2 + 1:
-        return None, None, None
+        return adx_out, pdi_out, mdi_out
+
     trs = _true_ranges(highs, lows, closes)
     plus_dm = [0.0]
     minus_dm = [0.0]
@@ -172,42 +215,58 @@ def _adx_di(
     sm_plus = _wilder_smooth(plus_dm[1:], period)
     sm_minus = _wilder_smooth(minus_dm[1:], period)
 
-    dx_list: list[float] = []
-    last_pdi: float | None = None
-    last_mdi: float | None = None
-    for tr_v, p_v, m_v in zip(sm_tr, sm_plus, sm_minus):
+    dx_vals: list[float] = []
+    dx_indices: list[int] = []
+    for offset, (tr_v, p_v, m_v) in enumerate(zip(sm_tr, sm_plus, sm_minus)):
+        idx = offset + 1
         if tr_v is None or p_v is None or m_v is None or tr_v <= 0:
             continue
         pdi = 100.0 * p_v / tr_v
         mdi = 100.0 * m_v / tr_v
-        last_pdi = pdi
-        last_mdi = mdi
+        pdi_out[idx] = pdi
+        mdi_out[idx] = mdi
         denom = pdi + mdi
-        dx_list.append(100.0 * abs(pdi - mdi) / denom if denom > 0 else 0.0)
+        dx = 100.0 * abs(pdi - mdi) / denom if denom > 0 else 0.0
+        dx_vals.append(dx)
+        dx_indices.append(idx)
 
-    if len(dx_list) < period:
-        return None, last_pdi, last_mdi
-    adx_series = _wilder_smooth(dx_list, period)
-    return adx_series[-1], last_pdi, last_mdi
+    if len(dx_vals) >= period:
+        adx_smooth = _wilder_smooth(dx_vals, period)
+        for idx, val in zip(dx_indices, adx_smooth):
+            adx_out[idx] = val
+
+    return adx_out, pdi_out, mdi_out
 
 
-def _supertrend(
+def _adx_di(
+    highs: list[float], lows: list[float], closes: list[float], period: int = 14
+) -> tuple[float | None, float | None, float | None]:
+    adx_s, pdi_s, mdi_s = _adx_di_series(highs, lows, closes, period)
+    return (
+        adx_s[-1] if adx_s else None,
+        pdi_s[-1] if pdi_s else None,
+        mdi_s[-1] if mdi_s else None,
+    )
+
+
+def _supertrend_series(
     highs: list[float],
     lows: list[float],
     closes: list[float],
     period: int = 10,
     mult: float = 3.0,
-) -> tuple[float | None, int | None]:
+) -> tuple[list[float | None], list[int | None]]:
     n = len(closes)
+    st: list[float | None] = [None] * n
+    direction: list[int | None] = [None] * n
     if n < period + 2:
-        return None, None
+        return st, direction
+
     trs = _true_ranges(highs, lows, closes)
     atrs = _wilder_smooth(trs, period)
 
     final_upper: list[float | None] = [None] * n
     final_lower: list[float | None] = [None] * n
-    st: list[float | None] = [None] * n
-    direction: list[int] = [1] * n
 
     for i in range(period - 1, n):
         atr_v = atrs[i]
@@ -233,14 +292,25 @@ def _supertrend(
         final_upper[i] = fu
         final_lower[i] = fl
 
-        prev_dir = direction[i - 1]
+        prev_dir = direction[i - 1] or 1
         if prev_dir == 1:
             direction[i] = -1 if closes[i] < fl else 1
         else:
             direction[i] = 1 if closes[i] > fu else -1
         st[i] = fl if direction[i] == 1 else fu
 
-    return st[-1], direction[-1]
+    return st, direction
+
+
+def _supertrend(
+    highs: list[float],
+    lows: list[float],
+    closes: list[float],
+    period: int = 10,
+    mult: float = 3.0,
+) -> tuple[float | None, int | None]:
+    st, direction = _supertrend_series(highs, lows, closes, period, mult)
+    return (st[-1] if st else None, direction[-1] if direction else None)
 
 
 def _ols_regression(values: list[float]) -> tuple[float | None, float | None]:
@@ -330,13 +400,521 @@ def _formula_entry(
     }
 
 
+def _classify_regime_mode(
+    adx14: float | None,
+    choppiness14: float | None,
+    hurst: float | None,
+) -> str:
+    """Classify market into TRENDING, MEAN_REVERTING, or BALANCED regime mode."""
+    is_trending = (adx14 is not None and adx14 >= 22.0) or (
+        hurst is not None and hurst >= 0.55
+    )
+    is_mean_rev = (choppiness14 is not None and choppiness14 >= 58.0) or (
+        hurst is not None and hurst < 0.45
+    )
+    if is_trending and not is_mean_rev:
+        return "TRENDING"
+    if is_mean_rev and not is_trending:
+        return "MEAN_REVERTING"
+    if is_trending and is_mean_rev:
+        if adx14 is not None and adx14 >= 26.0:
+            return "TRENDING"
+        if choppiness14 is not None and choppiness14 >= 62.0:
+            return "MEAN_REVERTING"
+    return "BALANCED"
+
+
+def _score_regime_adaptive(
+    *,
+    last_close: float,
+    ema9: float | None,
+    ema21: float | None,
+    ema50: float | None,
+    ema200: float | None,
+    hma20: float | None,
+    rsi14: float | None,
+    stoch_k: float | None,
+    stoch_rsi: float | None,
+    macd_hist: float | None,
+    cci20: float | None,
+    williams_r: float | None,
+    roc12: float | None,
+    bb_pct_b: float | None,
+    adx14: float | None,
+    plus_di14: float | None,
+    minus_di14: float | None,
+    aroon_osc: float | None,
+    st_bias: int | None,
+    choppiness14: float | None,
+    zscore20: float | None,
+    zscore50: float | None,
+    linreg_slope20: float | None,
+    hurst: float | None,
+    bars_count: int,
+) -> dict[str, Any]:
+    """Compute regime-adaptive composite score (-100..+100), confidence, and top drivers."""
+    regime_mode = _classify_regime_mode(adx14, choppiness14, hurst)
+
+    if regime_mode == "TRENDING":
+        weights = {
+            "EMA_9": 6.0,
+            "EMA_21": 8.0,
+            "EMA_50": 11.0,
+            "EMA_200": 12.0,
+            "HMA_20": 10.0,
+            "SUPERTREND_BIAS": 14.0,
+            "MACD_HISTOGRAM": 11.0,
+            "LINEAR_REG_SLOPE_20": 11.0,
+            "DMI_SPREAD": 9.0,
+            "AROON_OSCILLATOR": 6.0,
+            "ROC_12": 6.0,
+            "RSI_14": 4.0,
+            "STOCH_K_14": 2.0,
+            "ZSCORE_20": 2.0,
+            "BB_PERCENT_B": 2.0,
+            "WILLIAMS_R_14": 2.0,
+            "CCI_20": 4.0,
+        }
+    elif regime_mode == "MEAN_REVERTING":
+        weights = {
+            "RSI_14": 15.0,
+            "STOCH_K_14": 13.0,
+            "STOCH_RSI_14": 10.0,
+            "ZSCORE_20": 16.0,
+            "ZSCORE_50": 8.0,
+            "BB_PERCENT_B": 15.0,
+            "WILLIAMS_R_14": 12.0,
+            "CCI_20": 10.0,
+            "EMA_21": 3.0,
+            "EMA_50": 3.0,
+            "EMA_200": 4.0,
+            "HMA_20": 3.0,
+            "SUPERTREND_BIAS": 3.0,
+            "MACD_HISTOGRAM": 4.0,
+            "LINEAR_REG_SLOPE_20": 3.0,
+        }
+    else:  # BALANCED
+        weights = {
+            "EMA_9": 5.0,
+            "EMA_21": 7.0,
+            "EMA_50": 9.0,
+            "EMA_200": 10.0,
+            "HMA_20": 8.0,
+            "SUPERTREND_BIAS": 11.0,
+            "MACD_HISTOGRAM": 9.0,
+            "LINEAR_REG_SLOPE_20": 8.0,
+            "DMI_SPREAD": 7.0,
+            "AROON_OSCILLATOR": 5.0,
+            "ROC_12": 5.0,
+            "RSI_14": 8.0,
+            "STOCH_K_14": 6.0,
+            "ZSCORE_20": 7.0,
+            "BB_PERCENT_B": 6.0,
+            "WILLIAMS_R_14": 5.0,
+            "CCI_20": 6.0,
+        }
+
+    factors: list[tuple[str, str, float, float | None, str]] = []
+
+    def add_factor(key: str, name: str, vote: float | None, value: float | None, reason: str) -> None:
+        w = weights.get(key, 0.0)
+        if w <= 0.0 or vote is None:
+            return
+        clamped = max(-1.0, min(1.0, float(vote)))
+        factors.append((key, name, w * clamped, value, reason))
+
+    # Trend MA votes
+    for key, name, ma_v in (
+        ("EMA_9", "EMA (9)", ema9),
+        ("EMA_21", "EMA (21)", ema21),
+        ("EMA_50", "EMA (50)", ema50),
+        ("EMA_200", "EMA (200)", ema200),
+        ("HMA_20", "Hull MA (20)", hma20),
+    ):
+        if ma_v is not None:
+            v = 1.0 if last_close > ma_v else (-1.0 if last_close < ma_v else 0.0)
+            add_factor(key, name, v, ma_v, "Price above MA" if v > 0 else "Price below MA")
+
+    if st_bias is not None:
+        add_factor(
+            "SUPERTREND_BIAS",
+            "SuperTrend (10, 3.0)",
+            float(st_bias),
+            float(st_bias),
+            "SuperTrend bullish" if st_bias > 0 else "SuperTrend bearish",
+        )
+
+    if macd_hist is not None:
+        v = 1.0 if macd_hist > 0 else (-1.0 if macd_hist < 0 else 0.0)
+        add_factor("MACD_HISTOGRAM", "MACD Histogram", v, macd_hist, "Positive MACD momentum" if v > 0 else "Negative MACD momentum")
+
+    if linreg_slope20 is not None:
+        v = 1.0 if linreg_slope20 > 0 else (-1.0 if linreg_slope20 < 0 else 0.0)
+        add_factor("LINEAR_REG_SLOPE_20", "OLS Linear Reg Slope (20)", v, linreg_slope20, "Upward regression slope" if v > 0 else "Downward regression slope")
+
+    if plus_di14 is not None and minus_di14 is not None:
+        v = 1.0 if plus_di14 > minus_di14 else (-1.0 if minus_di14 > plus_di14 else 0.0)
+        add_factor("DMI_SPREAD", "+DI / -DI Directional Spread", v, plus_di14 - minus_di14, "+DI > -DI" if v > 0 else "-DI > +DI")
+
+    if aroon_osc is not None:
+        v = max(-1.0, min(1.0, aroon_osc / 50.0))
+        add_factor("AROON_OSCILLATOR", "Aroon Oscillator", v, aroon_osc, "Aroon bullish dominance" if v > 0 else "Aroon bearish dominance")
+
+    if roc12 is not None:
+        v = 1.0 if roc12 > 0 else (-1.0 if roc12 < 0 else 0.0)
+        add_factor("ROC_12", "Rate of Change (12)", v, roc12, "Positive 12-bar ROC" if v > 0 else "Negative 12-bar ROC")
+
+    # Oscillator votes adapt semantics by regime_mode
+    if rsi14 is not None:
+        if regime_mode == "TRENDING":
+            v = 1.0 if rsi14 >= 55.0 else (-1.0 if rsi14 <= 45.0 else (rsi14 - 50.0) / 10.0)
+            reason = "Bullish trend RSI momentum" if v > 0 else "Bearish trend RSI momentum"
+        else:
+            if rsi14 <= 30.0:
+                v, reason = 1.0, "Oversold RSI mean-reversion buy"
+            elif rsi14 >= 70.0:
+                v, reason = -1.0, "Overbought RSI mean-reversion sell"
+            elif rsi14 <= 40.0:
+                v, reason = 0.5, "Lower RSI range support"
+            elif rsi14 >= 60.0:
+                v, reason = -0.5, "Upper RSI range resistance"
+            else:
+                v, reason = 0.0, "Neutral RSI zone"
+        add_factor("RSI_14", "Wilder RSI (14)", v, rsi14, reason)
+
+    if stoch_k is not None:
+        if regime_mode == "TRENDING":
+            v = 0.7 if stoch_k > 55.0 else (-0.7 if stoch_k < 45.0 else 0.0)
+            reason = "Stochastic trend continuation"
+        else:
+            if stoch_k <= 20.0:
+                v, reason = 1.0, "Stochastic oversold reversal"
+            elif stoch_k >= 80.0:
+                v, reason = -1.0, "Stochastic overbought reversal"
+            elif stoch_k <= 35.0:
+                v, reason = 0.4, "Stochastic lower zone"
+            elif stoch_k >= 65.0:
+                v, reason = -0.4, "Stochastic upper zone"
+            else:
+                v, reason = 0.0, "Neutral Stochastic"
+        add_factor("STOCH_K_14", "Stochastic %K (14)", v, stoch_k, reason)
+
+    if stoch_rsi is not None:
+        if stoch_rsi <= 20.0:
+            v, reason = 1.0, "Stoch RSI oversold"
+        elif stoch_rsi >= 80.0:
+            v, reason = -1.0, "Stoch RSI overbought"
+        else:
+            v, reason = 0.0, "Neutral Stoch RSI"
+        add_factor("STOCH_RSI_14", "Stochastic RSI (14)", v, stoch_rsi, reason)
+
+    if zscore20 is not None:
+        if regime_mode == "TRENDING":
+            v = max(-1.0, min(1.0, zscore20 / 2.0))
+            reason = "Positive Z-score trend push" if v > 0 else "Negative Z-score trend push"
+        else:
+            # Contrarian mean-reversion: negative z-score -> buy, positive -> sell
+            v = max(-1.0, min(1.0, -zscore20 / 1.8))
+            reason = "Below-mean Z-score reversion buy" if v > 0 else "Above-mean Z-score reversion sell"
+        add_factor("ZSCORE_20", "Mean-Reversion Z-Score (20)", v, zscore20, reason)
+
+    if zscore50 is not None:
+        v = max(-1.0, min(1.0, -zscore50 / 2.0))
+        add_factor("ZSCORE_50", "Mean-Reversion Z-Score (50)", v, zscore50, "50-bar mean reversion")
+
+    if bb_pct_b is not None:
+        if regime_mode == "TRENDING":
+            v = 0.8 if bb_pct_b > 0.6 else (-0.8 if bb_pct_b < 0.4 else 0.0)
+            reason = "Upper Bollinger band momentum" if v > 0 else "Lower Bollinger band momentum"
+        else:
+            v = max(-1.0, min(1.0, (0.5 - bb_pct_b) * 2.2))
+            reason = "Near lower Bollinger band" if v > 0 else "Near upper Bollinger band"
+        add_factor("BB_PERCENT_B", "Bollinger %B", v, bb_pct_b, reason)
+
+    if williams_r is not None:
+        if williams_r <= -80.0:
+            v, reason = 1.0, "Williams %R oversold"
+        elif williams_r >= -20.0:
+            v, reason = -1.0, "Williams %R overbought"
+        else:
+            v, reason = (-50.0 - williams_r) / 50.0, "Williams %R mid-range"
+        add_factor("WILLIAMS_R_14", "Williams %R (14)", v, williams_r, reason)
+
+    if cci20 is not None:
+        if regime_mode == "MEAN_REVERTING":
+            if cci20 <= -100.0:
+                v, reason = 1.0, "CCI oversold mean-reversion"
+            elif cci20 >= 100.0:
+                v, reason = -1.0, "CCI overbought mean-reversion"
+            else:
+                v, reason = 0.0, "Neutral CCI"
+        else:
+            if cci20 >= 100.0:
+                v, reason = 1.0, "CCI bullish breakout"
+            elif cci20 <= -100.0:
+                v, reason = -1.0, "CCI bearish breakdown"
+            else:
+                v, reason = cci20 / 150.0, "CCI directional drift"
+        add_factor("CCI_20", "Commodity Channel Index (20)", v, cci20, reason)
+
+    total_weight = sum(weights[k] for k, _, _, _, _ in factors)
+    raw_sum = sum(contrib for _, _, contrib, _, _ in factors)
+    composite_score = (raw_sum / total_weight) * 100.0 if total_weight > 0 else 0.0
+    composite_score = max(-100.0, min(100.0, composite_score))
+
+    # Confidence combines directional agreement across active factors + sample sufficiency
+    abs_contrib_sum = sum(abs(c) for _, _, c, _, _ in factors)
+    agreement = (abs(raw_sum) / abs_contrib_sum) if abs_contrib_sum > 1e-9 else 0.0
+    sample_factor = min(1.0, max(0.4, bars_count / 200.0))
+    magnitude_factor = min(1.0, abs(composite_score) / 65.0)
+    confidence_pct = round(
+        max(5.0, min(99.0, (0.55 * agreement + 0.45 * magnitude_factor) * sample_factor * 100.0)),
+        1,
+    )
+
+    bull_drivers = sorted(
+        [
+            {
+                "key": k,
+                "name": nm,
+                "contribution": round((c / total_weight) * 100.0, 2) if total_weight > 0 else 0.0,
+                "value": _safe_round(val, 4),
+                "reason": rsn,
+            }
+            for k, nm, c, val, rsn in factors
+            if c > 0.01
+        ],
+        key=lambda d: d["contribution"],
+        reverse=True,
+    )[:5]
+
+    bear_drivers = sorted(
+        [
+            {
+                "key": k,
+                "name": nm,
+                "contribution": round((c / total_weight) * 100.0, 2) if total_weight > 0 else 0.0,
+                "value": _safe_round(val, 4),
+                "reason": rsn,
+            }
+            for k, nm, c, val, rsn in factors
+            if c < -0.01
+        ],
+        key=lambda d: d["contribution"],
+    )[:5]
+
+    if composite_score >= 45.0:
+        verdict = "STRONG BUY"
+    elif composite_score >= 15.0:
+        verdict = "BUY"
+    elif composite_score <= -45.0:
+        verdict = "STRONG SELL"
+    elif composite_score <= -15.0:
+        verdict = "SELL"
+    else:
+        verdict = "NEUTRAL"
+
+    if regime_mode == "TRENDING":
+        regime_label = (
+            "Trending Bullish"
+            if composite_score >= 0
+            else "Trending Bearish"
+        )
+    elif regime_mode == "MEAN_REVERTING":
+        regime_label = "Mean-Reverting / Choppy Range"
+    else:
+        regime_label = "Transitional / Balanced"
+
+    return {
+        "regime_mode": regime_mode,
+        "regime": regime_label,
+        "composite_score": composite_score,
+        "signal": verdict,
+        "confidence_pct": confidence_pct,
+        "top_bullish_drivers": bull_drivers,
+        "top_bearish_drivers": bear_drivers,
+    }
+
+
+def compute_market_structure(
+    candles: list[dict[str, Any]],
+    atr_safe: float,
+    pivot_s1: float,
+    pivot_r1: float,
+    price_dec: int = 2,
+) -> dict[str, Any]:
+    """Detect 5-bar fractal Swing High/Low, BOS, CHoCH, active FVGs, and ATR distance to S/R."""
+    n = len(candles)
+    highs = [float(c["high"]) for c in candles]
+    lows = [float(c["low"]) for c in candles]
+    closes = [float(c["close"]) for c in candles]
+    times = [int(c["time"]) for c in candles]
+    last_close = closes[-1]
+
+    swing_highs: list[dict[str, Any]] = []
+    swing_lows: list[dict[str, Any]] = []
+    for i in range(2, n - 2):
+        if (
+            highs[i] > highs[i - 1]
+            and highs[i] >= highs[i - 2]
+            and highs[i] > highs[i + 1]
+            and highs[i] >= highs[i + 2]
+        ):
+            swing_highs.append({"index": i, "time": times[i], "price": _safe_round(highs[i], price_dec)})
+        if (
+            lows[i] < lows[i - 1]
+            and lows[i] <= lows[i - 2]
+            and lows[i] < lows[i + 1]
+            and lows[i] <= lows[i + 2]
+        ):
+            swing_lows.append({"index": i, "time": times[i], "price": _safe_round(lows[i], price_dec)})
+
+    # Determine structural trend from last two swing highs & lows
+    structure_bias = "RANGING"
+    if len(swing_highs) >= 2 and len(swing_lows) >= 2:
+        hh = swing_highs[-1]["price"] > swing_highs[-2]["price"]
+        hl = swing_lows[-1]["price"] > swing_lows[-2]["price"]
+        lh = swing_highs[-1]["price"] < swing_highs[-2]["price"]
+        ll = swing_lows[-1]["price"] < swing_lows[-2]["price"]
+        if hh and hl:
+            structure_bias = "BULLISH"
+        elif lh and ll:
+            structure_bias = "BEARISH"
+        elif hh or hl:
+            structure_bias = "BULLISH_TILT"
+        elif lh or ll:
+            structure_bias = "BEARISH_TILT"
+
+    # Detect most recent Break of Structure (BOS) or Change of Character (CHoCH)
+    latest_event: dict[str, Any] = {
+        "event": "NONE",
+        "direction": "NEUTRAL",
+        "broken_level": None,
+        "bar_time": None,
+        "bars_ago": None,
+    }
+    if swing_highs and swing_lows:
+        sh_by_idx = {s["index"]: s for s in swing_highs}
+        sl_by_idx = {s["index"]: s for s in swing_lows}
+        active_sh: float | None = None
+        active_sl: float | None = None
+        trend_state = "NEUTRAL"
+
+        for i in range(n):
+            # A 5-bar fractal at i-2 becomes confirmed at bar i
+            if (i - 2) in sh_by_idx:
+                active_sh = float(sh_by_idx[i - 2]["price"])
+            if (i - 2) in sl_by_idx:
+                active_sl = float(sl_by_idx[i - 2]["price"])
+
+            if active_sh is not None and closes[i] > active_sh:
+                ev_type = "CHoCH" if trend_state == "BEARISH" else "BOS"
+                trend_state = "BULLISH"
+                latest_event = {
+                    "event": ev_type,
+                    "direction": "BULLISH",
+                    "broken_level": _safe_round(active_sh, price_dec),
+                    "bar_time": times[i],
+                    "bars_ago": (n - 1) - i,
+                }
+                active_sh = None
+            elif active_sl is not None and closes[i] < active_sl:
+                ev_type = "CHoCH" if trend_state == "BULLISH" else "BOS"
+                trend_state = "BEARISH"
+                latest_event = {
+                    "event": ev_type,
+                    "direction": "BEARISH",
+                    "broken_level": _safe_round(active_sl, price_dec),
+                    "bar_time": times[i],
+                    "bars_ago": (n - 1) - i,
+                }
+                active_sl = None
+
+    # Active (unmitigated) Fair Value Gaps (FVG) over recent 120 bars
+    active_bull_fvgs: list[dict[str, Any]] = []
+    active_bear_fvgs: list[dict[str, Any]] = []
+    scan_start = max(2, n - 120)
+    for i in range(scan_start, n):
+        # Bullish FVG: candle[i].low > candle[i-2].high
+        if lows[i] > highs[i - 2]:
+            gap_low = highs[i - 2]
+            gap_high = lows[i]
+            # Unmitigated if no subsequent bar traded down through gap_low
+            mitigated = any(lows[j] <= gap_low for j in range(i + 1, n))
+            if not mitigated:
+                mid = (gap_low + gap_high) / 2.0
+                active_bull_fvgs.append(
+                    {
+                        "direction": "BULLISH",
+                        "low": _safe_round(gap_low, price_dec),
+                        "high": _safe_round(gap_high, price_dec),
+                        "midpoint": _safe_round(mid, price_dec),
+                        "distance_atr": _safe_round(abs(last_close - mid) / atr_safe, 2),
+                        "time": times[i],
+                    }
+                )
+        # Bearish FVG: candle[i].high < candle[i-2].low
+        if highs[i] < lows[i - 2]:
+            gap_low = highs[i]
+            gap_high = lows[i - 2]
+            mitigated = any(highs[j] >= gap_high for j in range(i + 1, n))
+            if not mitigated:
+                mid = (gap_low + gap_high) / 2.0
+                active_bear_fvgs.append(
+                    {
+                        "direction": "BEARISH",
+                        "low": _safe_round(gap_low, price_dec),
+                        "high": _safe_round(gap_high, price_dec),
+                        "midpoint": _safe_round(mid, price_dec),
+                        "distance_atr": _safe_round(abs(last_close - mid) / atr_safe, 2),
+                        "time": times[i],
+                    }
+                )
+
+    all_active_fvgs = active_bull_fvgs + active_bear_fvgs
+    nearest_fvg = (
+        min(all_active_fvgs, key=lambda g: g["distance_atr"] if g["distance_atr"] is not None else 9999.0)
+        if all_active_fvgs
+        else None
+    )
+
+    # Nearest Support and Resistance levels & distance in ATR units
+    support_levels = [s["price"] for s in swing_lows if s["price"] < last_close]
+    if pivot_s1 < last_close:
+        support_levels.append(pivot_s1)
+    nearest_support = max(support_levels) if support_levels else min(lows[-min(50, n) :])
+
+    resistance_levels = [s["price"] for s in swing_highs if s["price"] > last_close]
+    if pivot_r1 > last_close:
+        resistance_levels.append(pivot_r1)
+    nearest_resistance = min(resistance_levels) if resistance_levels else max(highs[-min(50, n) :])
+
+    dist_sup_atr = max(0.0, (last_close - nearest_support) / atr_safe) if atr_safe > 0 else 0.0
+    dist_res_atr = max(0.0, (nearest_resistance - last_close) / atr_safe) if atr_safe > 0 else 0.0
+
+    return {
+        "structure_bias": structure_bias,
+        "latest_bos_choch": latest_event,
+        "recent_swing_highs": swing_highs[-5:],
+        "recent_swing_lows": swing_lows[-5:],
+        "active_fvg_count": len(all_active_fvgs),
+        "nearest_active_fvg": nearest_fvg,
+        "nearest_bullish_fvg": active_bull_fvgs[-1] if active_bull_fvgs else None,
+        "nearest_bearish_fvg": active_bear_fvgs[-1] if active_bear_fvgs else None,
+        "nearest_support": _safe_round(nearest_support, price_dec),
+        "nearest_resistance": _safe_round(nearest_resistance, price_dec),
+        "distance_to_support_atr": _safe_round(dist_sup_atr, 2),
+        "distance_to_resistance_atr": _safe_round(dist_res_atr, 2),
+    }
+
+
 def compute_quant_analysis(
     symbol: str,
     timeframe: str,
     candles: list[dict[str, Any]],
     decimals: int = 2,
 ) -> dict[str, Any]:
-    """Compute all 60 quantitative formulas, composite score, regime, and ATR risk plan."""
+    """Compute all 60 quantitative formulas, regime-adaptive score, market structure, and ATR risk plan."""
     if not candles or len(candles) < 20:
         raise ValueError(
             f"At least 20 candles are required for quantitative analysis (received {len(candles)})."
@@ -351,7 +929,6 @@ def compute_quant_analysis(
     price_dec = max(2, min(decimals, 5))
     bars_per_year = _BARS_PER_YEAR.get(timeframe, 252.0 * 24.0)
 
-    # Log returns
     log_returns = [
         math.log(closes[i] / closes[i - 1])
         for i in range(1, n)
@@ -388,7 +965,6 @@ def compute_quant_analysis(
     rsi_s = _rsi_series(closes, 14)
     rsi14 = rsi_s[-1]
 
-    # Stochastic %K / %D
     stoch_k_series: list[float] = []
     for i in range(13, n):
         hh = max(highs[i - 13 : i + 1])
@@ -427,21 +1003,18 @@ def compute_quant_analysis(
         else None
     )
 
-    # CCI 20
     tps = [(h + l + c) / 3.0 for h, l, c in zip(highs, lows, closes)]
     tp_win = tps[-20:]
     tp_mean = sum(tp_win) / len(tp_win)
     mean_dev = sum(abs(x - tp_mean) for x in tp_win) / len(tp_win)
     cci20 = (tps[-1] - tp_mean) / (0.015 * mean_dev) if mean_dev > 0 else 0.0
 
-    # Williams %R 14
     hh14 = max(highs[-14:])
     ll14 = min(lows[-14:])
     williams_r = (
         ((hh14 - last_close) / (hh14 - ll14)) * -100.0 if (hh14 - ll14) > 0 else -50.0
     )
 
-    # ROC 12
     roc12 = (
         ((last_close - closes[-13]) / closes[-13]) * 100.0
         if n >= 13 and closes[-13] != 0
@@ -492,13 +1065,11 @@ def compute_quant_analysis(
 
     st_val, st_bias = _supertrend(highs, lows, closes, period=10, mult=3.0)
 
-    # Kaufman Efficiency Ratio 20
     er_n = min(20, n - 1)
     net_change = abs(closes[-1] - closes[-1 - er_n])
     path_len = sum(abs(closes[i] - closes[i - 1]) for i in range(n - er_n, n))
     kaufman_er = (net_change / path_len) if path_len > 0 else 0.0
 
-    # Choppiness Index 14
     sum_tr14 = sum(trs[-14:])
     if (hh14 - ll14) > 0 and sum_tr14 > 0:
         choppiness14 = 100.0 * math.log10(sum_tr14 / (hh14 - ll14)) / math.log10(14.0)
@@ -574,7 +1145,6 @@ def compute_quant_analysis(
         skewness = 0.0
         kurtosis = 0.0
 
-    # Parkinson Volatility (high-low range estimator)
     pk_terms = [
         (math.log(h / l) ** 2) for h, l in zip(highs[-50:], lows[-50:]) if h > 0 and l > 0 and h >= l
     ]
@@ -584,7 +1154,6 @@ def compute_quant_analysis(
         else 0.0
     )
 
-    # Garman-Klass Volatility (OHLC estimator)
     gk_terms: list[float] = []
     for o, h, l, c in zip(opens[-50:], highs[-50:], lows[-50:], closes[-50:]):
         if o > 0 and h > 0 and l > 0 and c > 0 and h >= l:
@@ -609,57 +1178,38 @@ def compute_quant_analysis(
         ((last_close - ema200) / ema200) * 100.0 if (ema200 and ema200 > 0) else None
     )
 
-    # --- Multi-Factor Quantitative Composite Score (-100 to +100) ---
-    score = 0.0
-    # Trend votes (up to +/-40)
-    for ma_v, w in ((ema9, 5), (ema21, 7), (ema50, 9), (ema200, 10), (hma20, 9)):
-        if ma_v is not None:
-            score += w if last_close > ma_v else -w
-    # Momentum votes (up to +/-30)
-    if rsi14 is not None:
-        if rsi14 > 55:
-            score += 8
-        elif rsi14 < 45:
-            score -= 8
-    if macd_hist is not None:
-        score += 10 if macd_hist > 0 else -10
-    if roc12 is not None:
-        score += 6 if roc12 > 0 else -6
-    if cci20 > 50:
-        score += 6
-    elif cci20 < -50:
-        score -= 6
-    # Directional / Structure votes (up to +/-30)
-    if st_bias is not None:
-        score += 12 * st_bias
-    if plus_di14 is not None and minus_di14 is not None:
-        score += 8 if plus_di14 > minus_di14 else -8
-    if linreg_slope20 is not None:
-        score += 10 if linreg_slope20 > 0 else -10
-
-    composite_score = max(-100.0, min(100.0, score))
-
-    if composite_score >= 45:
-        verdict = "STRONG BUY"
-    elif composite_score >= 15:
-        verdict = "BUY"
-    elif composite_score <= -45:
-        verdict = "STRONG SELL"
-    elif composite_score <= -15:
-        verdict = "SELL"
-    else:
-        verdict = "NEUTRAL"
-
-    # Market Regime classification
-    is_trending = (adx14 is not None and adx14 >= 22) or (hurst is not None and hurst >= 0.55)
-    if is_trending and composite_score > 10:
-        regime = "Trending Bullish"
-    elif is_trending and composite_score < -10:
-        regime = "Trending Bearish"
-    elif choppiness14 >= 58 or (hurst is not None and hurst < 0.45):
-        regime = "Mean-Reverting / Choppy Range"
-    else:
-        regime = "Transitional / Balanced"
+    # --- Regime-Adaptive Multi-Factor Composite Scoring ---
+    adaptive = _score_regime_adaptive(
+        last_close=last_close,
+        ema9=ema9,
+        ema21=ema21,
+        ema50=ema50,
+        ema200=ema200,
+        hma20=hma20,
+        rsi14=rsi14,
+        stoch_k=stoch_k,
+        stoch_rsi=stoch_rsi,
+        macd_hist=macd_hist,
+        cci20=cci20,
+        williams_r=williams_r,
+        roc12=roc12,
+        bb_pct_b=bb_pct_b,
+        adx14=adx14,
+        plus_di14=plus_di14,
+        minus_di14=minus_di14,
+        aroon_osc=aroon_osc,
+        st_bias=st_bias,
+        choppiness14=choppiness14,
+        zscore20=zscore20,
+        zscore50=zscore50,
+        linreg_slope20=linreg_slope20,
+        hurst=hurst,
+        bars_count=n,
+    )
+    composite_score = adaptive["composite_score"]
+    verdict = adaptive["signal"]
+    regime = adaptive["regime"]
+    regime_mode = adaptive["regime_mode"]
 
     # ATR-based Risk Plan
     atr_safe = atr14 if (atr14 and atr14 > 0) else (last_close * 0.002)
@@ -667,6 +1217,7 @@ def compute_quant_analysis(
     risk_plan = {
         "bias": "LONG" if composite_score >= 0 else "SHORT",
         "entry_reference": _safe_round(last_close, price_dec),
+        "atr_14": _safe_round(atr_safe, price_dec + 1),
         "stop_loss_1_5_atr": _safe_round(last_close - direction_mult * 1.5 * atr_safe, price_dec),
         "take_profit_1_2_atr": _safe_round(last_close + direction_mult * 2.0 * atr_safe, price_dec),
         "take_profit_2_3_atr": _safe_round(last_close + direction_mult * 3.0 * atr_safe, price_dec),
@@ -675,6 +1226,15 @@ def compute_quant_analysis(
         "swing_high_50": _safe_round(swing_high, price_dec),
         "swing_low_50": _safe_round(swing_low, price_dec),
     }
+
+    # Market Structure & Price Action Quant Module
+    market_structure = compute_market_structure(
+        candles=candles,
+        atr_safe=atr_safe,
+        pivot_s1=pivot_s1,
+        pivot_r1=pivot_r1,
+        price_dec=price_dec,
+    )
 
     # Build exact 60 formula entries
     formulas: list[dict[str, Any]] = [
@@ -757,13 +1317,554 @@ def compute_quant_analysis(
         "last_price": _safe_round(last_close, price_dec),
         "formula_count": len(formulas),
         "composite_score": _safe_round(composite_score, 1),
+        "confidence_pct": adaptive["confidence_pct"],
         "signal": verdict,
         "regime": regime,
+        "regime_mode": regime_mode,
+        "top_bullish_drivers": adaptive["top_bullish_drivers"],
+        "top_bearish_drivers": adaptive["top_bearish_drivers"],
         "signal_breakdown": {
             "bullish": bull_count,
             "bearish": bear_count,
             "neutral_or_info": neut_count,
         },
         "risk_plan": risk_plan,
+        "market_structure": market_structure,
         "formulas": formulas,
+    }
+
+
+def run_walk_forward_backtest(
+    symbol: str,
+    timeframe: str,
+    candles: list[dict[str, Any]],
+    risk_reward: float = 2.0,
+    decimals: int = 2,
+    entry_threshold: float = 25.0,
+    atr_sl_mult: float = 1.5,
+) -> dict[str, Any]:
+    """No-lookahead bar-by-bar walk-forward simulation of the 60-formula regime-adaptive engine.
+
+    Signal is computed strictly using data up to bar `i`; entries execute at bar `i+1` open
+    with SL = `atr_sl_mult * ATR(14)[i]` and TP = `risk_reward * SL_distance`.
+    """
+    n = len(candles)
+    if n < 80:
+        raise ValueError(
+            f"At least 80 candles are required for walk-forward backtest (received {n})."
+        )
+    if risk_reward <= 0.2 or risk_reward > 10.0:
+        raise ValueError("risk_reward must be between 0.2 and 10.0.")
+
+    opens = [float(c["open"]) for c in candles]
+    highs = [float(c["high"]) for c in candles]
+    lows = [float(c["low"]) for c in candles]
+    closes = [float(c["close"]) for c in candles]
+    times = [int(c["time"]) for c in candles]
+    price_dec = max(2, min(decimals, 5))
+
+    # Strictly causal precomputation (value at index i only depends on 0..i)
+    sma20_s = _sma_series(closes, 20)
+    sma50_s = _sma_series(closes, 50)
+    std20_s = _std_series(closes, 20)
+    std50_s = _std_series(closes, 50)
+    ema9_s = _ema_series(closes, 9)
+    ema12_s = _ema_series(closes, 12)
+    ema21_s = _ema_series(closes, 21)
+    ema26_s = _ema_series(closes, 26)
+    ema50_s = _ema_series(closes, 50)
+    ema200_s = _ema_series(closes, 200)
+    hma20_s = _hma_series(closes, 20)
+    rsi14_s = _rsi_series(closes, 14)
+
+    # MACD histogram aligned to original indices
+    macd_raw_vals: list[float] = []
+    macd_raw_idx: list[int] = []
+    for i in range(n):
+        if ema12_s[i] is not None and ema26_s[i] is not None:
+            macd_raw_vals.append(ema12_s[i] - ema26_s[i])  # type: ignore[operator]
+            macd_raw_idx.append(i)
+    macd_sig_vals = _ema_series(macd_raw_vals, 9)
+    macd_hist_s: list[float | None] = [None] * n
+    for idx, m_v, s_v in zip(macd_raw_idx, macd_raw_vals, macd_sig_vals):
+        if s_v is not None:
+            macd_hist_s[idx] = m_v - s_v
+
+    trs = _true_ranges(highs, lows, closes)
+    atr14_s = _wilder_smooth(trs, 14)
+    adx14_s, pdi14_s, mdi14_s = _adx_di_series(highs, lows, closes, 14)
+    _, st_bias_s = _supertrend_series(highs, lows, closes, period=10, mult=3.0)
+
+    log_ret_s: list[float] = [0.0]
+    for i in range(1, n):
+        log_ret_s.append(
+            math.log(closes[i] / closes[i - 1])
+            if closes[i] > 0 and closes[i - 1] > 0
+            else 0.0
+        )
+
+    tps = [(h + l + c) / 3.0 for h, l, c in zip(highs, lows, closes)]
+    warmup = 200 if n >= 240 else max(55, n // 3)
+
+    closed_trades: list[dict[str, Any]] = []
+    open_pos: dict[str, Any] | None = None
+    last_hurst: float | None = None
+
+    for i in range(warmup, n - 1):
+        # 1. Manage active position on bar `i`
+        if open_pos is not None:
+            direction = open_pos["direction"]
+            sl = open_pos["stop_loss"]
+            tp = open_pos["take_profit"]
+            exit_price: float | None = None
+            result: str | None = None
+            r_mult = 0.0
+
+            if direction == "LONG":
+                if lows[i] <= sl:
+                    exit_price, result, r_mult = sl, "LOSS", -1.0
+                elif highs[i] >= tp:
+                    exit_price, result, r_mult = tp, "WIN", float(risk_reward)
+            else:
+                if highs[i] >= sl:
+                    exit_price, result, r_mult = sl, "LOSS", -1.0
+                elif lows[i] <= tp:
+                    exit_price, result, r_mult = tp, "WIN", float(risk_reward)
+
+            if exit_price is not None and result is not None:
+                closed_trades.append(
+                    {
+                        "direction": direction,
+                        "entry_time": open_pos["entry_time"],
+                        "exit_time": times[i],
+                        "entry_price": _safe_round(open_pos["entry_price"], price_dec),
+                        "exit_price": _safe_round(exit_price, price_dec),
+                        "stop_loss": _safe_round(sl, price_dec),
+                        "take_profit": _safe_round(tp, price_dec),
+                        "result": result,
+                        "r_multiple": round(r_mult, 2),
+                        "bars_held": i - open_pos["entry_idx"],
+                        "regime_mode": open_pos["regime_mode"],
+                    }
+                )
+                open_pos = None
+
+        # 2. Evaluate new entry strictly on closed bar `i` -> execute at bar `i+1` open
+        if open_pos is not None:
+            continue
+
+        atr_val = atr14_s[i]
+        if atr_val is None or atr_val <= 0:
+            continue
+
+        # Refresh Hurst every 10 bars on trailing window (<=128 returns) for O(N) speed
+        if (i - warmup) % 10 == 0:
+            lr_win = log_ret_s[max(1, i - 127) : i + 1]
+            last_hurst = _hurst_exponent(lr_win)
+
+        # Bar-i causal oscillators
+        hh14 = max(highs[i - 13 : i + 1])
+        ll14 = min(lows[i - 13 : i + 1])
+        stoch_k = ((closes[i] - ll14) / (hh14 - ll14)) * 100.0 if (hh14 - ll14) > 0 else 50.0
+        williams_r = ((hh14 - closes[i]) / (hh14 - ll14)) * -100.0 if (hh14 - ll14) > 0 else -50.0
+
+        sum_tr14 = sum(trs[i - 13 : i + 1])
+        chop14 = (
+            100.0 * math.log10(sum_tr14 / (hh14 - ll14)) / math.log10(14.0)
+            if (hh14 - ll14) > 0 and sum_tr14 > 0
+            else 50.0
+        )
+
+        tp_win = tps[i - 19 : i + 1]
+        tp_mean = sum(tp_win) / 20.0
+        mean_dev = sum(abs(x - tp_mean) for x in tp_win) / 20.0
+        cci20 = (tps[i] - tp_mean) / (0.015 * mean_dev) if mean_dev > 0 else 0.0
+
+        roc12 = ((closes[i] - closes[i - 12]) / closes[i - 12]) * 100.0 if closes[i - 12] != 0 else 0.0
+        sma20_v = sma20_s[i]
+        std20_v = std20_s[i]
+        z20 = ((closes[i] - sma20_v) / std20_v) if (sma20_v is not None and std20_v and std20_v > 0) else 0.0
+        sma50_v = sma50_s[i]
+        std50_v = std50_s[i]
+        z50 = ((closes[i] - sma50_v) / std50_v) if (sma50_v is not None and std50_v and std50_v > 0) else None
+        bb_pct_b = (
+            (closes[i] - (sma20_v - 2.0 * std20_v)) / (4.0 * std20_v)
+            if (sma20_v is not None and std20_v and std20_v > 0)
+            else None
+        )
+        slope20, _ = _ols_regression(closes[i - 19 : i + 1])
+
+        aroon_h = highs[i - 25 : i + 1]
+        aroon_l = lows[i - 25 : i + 1]
+        bsh = 25 - max(range(26), key=lambda k: aroon_h[k])
+        bsl = 25 - min(range(26), key=lambda k: aroon_l[k])
+        aroon_osc = ((25 - bsh) / 25.0 - (25 - bsl) / 25.0) * 100.0
+
+        rsi_hist = [v for v in rsi14_s[max(0, i - 13) : i + 1] if v is not None]
+        if len(rsi_hist) >= 14:
+            rmin, rmax = min(rsi_hist), max(rsi_hist)
+            s_rsi = ((rsi_hist[-1] - rmin) / (rmax - rmin)) * 100.0 if (rmax - rmin) > 0 else 50.0
+        else:
+            s_rsi = None
+
+        scored = _score_regime_adaptive(
+            last_close=closes[i],
+            ema9=ema9_s[i],
+            ema21=ema21_s[i],
+            ema50=ema50_s[i],
+            ema200=ema200_s[i],
+            hma20=hma20_s[i],
+            rsi14=rsi14_s[i],
+            stoch_k=stoch_k,
+            stoch_rsi=s_rsi,
+            macd_hist=macd_hist_s[i],
+            cci20=cci20,
+            williams_r=williams_r,
+            roc12=roc12,
+            bb_pct_b=bb_pct_b,
+            adx14=adx14_s[i],
+            plus_di14=pdi14_s[i],
+            minus_di14=mdi14_s[i],
+            aroon_osc=aroon_osc,
+            st_bias=st_bias_s[i],
+            choppiness14=chop14,
+            zscore20=z20,
+            zscore50=z50,
+            linreg_slope20=slope20,
+            hurst=last_hurst,
+            bars_count=i + 1,
+        )
+
+        comp = scored["composite_score"]
+        if abs(comp) < entry_threshold:
+            continue
+
+        entry_p = opens[i + 1]
+        sl_dist = atr_sl_mult * atr_val
+        if sl_dist <= 0:
+            continue
+
+        if comp >= entry_threshold:
+            open_pos = {
+                "direction": "LONG",
+                "entry_idx": i + 1,
+                "entry_time": times[i + 1],
+                "entry_price": entry_p,
+                "stop_loss": entry_p - sl_dist,
+                "take_profit": entry_p + risk_reward * sl_dist,
+                "regime_mode": scored["regime_mode"],
+            }
+        else:
+            open_pos = {
+                "direction": "SHORT",
+                "entry_idx": i + 1,
+                "entry_time": times[i + 1],
+                "entry_price": entry_p,
+                "stop_loss": entry_p + sl_dist,
+                "take_profit": entry_p - risk_reward * sl_dist,
+                "regime_mode": scored["regime_mode"],
+            }
+
+    # Aggregate statistics
+    total_trades = len(closed_trades)
+    wins = sum(1 for t in closed_trades if t["result"] == "WIN")
+    losses = total_trades - wins
+    win_rate_pct = (wins / total_trades) * 100.0 if total_trades > 0 else 0.0
+
+    r_list = [float(t["r_multiple"]) for t in closed_trades]
+    gross_profit_r = sum(r for r in r_list if r > 0)
+    gross_loss_r = abs(sum(r for r in r_list if r < 0))
+    if gross_loss_r > 0:
+        profit_factor: float | None = gross_profit_r / gross_loss_r
+    elif gross_profit_r > 0:
+        profit_factor = 99.99
+    else:
+        profit_factor = 0.0
+
+    expectancy_r = (sum(r_list) / total_trades) if total_trades > 0 else 0.0
+
+    # Equity curve assuming 1.0% risk per trade
+    equity = 1.0
+    peak_eq = 1.0
+    max_dd = 0.0
+    trade_returns: list[float] = []
+    for r in r_list:
+        ret = 0.01 * r
+        trade_returns.append(ret)
+        equity *= 1.0 + ret
+        if equity > peak_eq:
+            peak_eq = equity
+        dd = (peak_eq - equity) / peak_eq if peak_eq > 0 else 0.0
+        if dd > max_dd:
+            max_dd = dd
+
+    if len(trade_returns) >= 2:
+        mean_tr = sum(trade_returns) / len(trade_returns)
+        var_tr = sum((x - mean_tr) ** 2 for x in trade_returns) / (len(trade_returns) - 1)
+        std_tr = math.sqrt(max(var_tr, 0.0))
+        sharpe_ratio = (mean_tr / std_tr) * math.sqrt(len(trade_returns)) if std_tr > 1e-12 else 0.0
+    else:
+        sharpe_ratio = 0.0
+
+    return {
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "bars_total": n,
+        "warmup_bars": warmup,
+        "bars_simulated": max(0, (n - 1) - warmup),
+        "rules": {
+            "entry_score_threshold": entry_threshold,
+            "stop_loss_atr_mult": atr_sl_mult,
+            "risk_reward": risk_reward,
+            "execution": "no_lookahead_next_bar_open",
+        },
+        "total_trades": total_trades,
+        "wins": wins,
+        "losses": losses,
+        "win_rate_pct": _safe_round(win_rate_pct, 2),
+        "profit_factor": _safe_round(profit_factor, 2),
+        "expectancy_r": _safe_round(expectancy_r, 3),
+        "cumulative_return_pct_1pct_risk": _safe_round((equity - 1.0) * 100.0, 2),
+        "max_drawdown_pct": _safe_round(max_dd * 100.0, 2),
+        "sharpe_ratio": _safe_round(sharpe_ratio, 2),
+        "has_open_position_at_end": open_pos is not None,
+        "recent_trades": closed_trades[-5:],
+    }
+
+
+def compute_position_sizing(
+    symbol: str,
+    account_balance: float,
+    risk_pct: float,
+    quant_report: dict[str, Any],
+    backtest_report: dict[str, Any] | None = None,
+    decimals: int = 2,
+) -> dict[str, Any]:
+    """Compute institutional ATR-based stop loss, exact lot/unit sizing, R:R, and Half-Kelly."""
+    if account_balance <= 0:
+        raise ValueError("account_balance must be greater than 0.")
+    if risk_pct <= 0 or risk_pct > 25.0:
+        raise ValueError("risk_pct must be between 0.01 and 25.0.")
+
+    spec = _CONTRACT_SPECS.get(
+        symbol,
+        {"contract_size": 1.0, "quote_currency": "USD", "unit_label": "units", "min_lot": 0.01},
+    )
+    price_dec = max(2, min(decimals, 5))
+    risk_plan = quant_report.get("risk_plan") or {}
+    entry = float(risk_plan.get("entry_reference") or quant_report.get("last_price") or 0.0)
+    atr_14 = float(risk_plan.get("atr_14") or 0.0)
+    if entry <= 0:
+        raise ValueError(f"Invalid entry price for {symbol}.")
+    if atr_14 <= 0:
+        atr_14 = entry * 0.002
+
+    bias = str(risk_plan.get("bias") or ("LONG" if float(quant_report.get("composite_score", 0)) >= 0 else "SHORT"))
+    direction_mult = 1.0 if bias == "LONG" else -1.0
+
+    sl_dist = 1.5 * atr_14
+    tp1_dist = 2.0 * atr_14
+    tp2_dist = 3.0 * atr_14
+    sl_price = entry - direction_mult * sl_dist
+    tp1_price = entry + direction_mult * tp1_dist
+    tp2_price = entry + direction_mult * tp2_dist
+
+    risk_amount_usd = account_balance * (risk_pct / 100.0)
+    # Convert 1 unit of quote currency PnL into USD
+    quote_to_usd = (1.0 / entry) if spec["quote_currency"] == "JPY" else 1.0
+    usd_risk_per_unit = sl_dist * quote_to_usd
+    position_units = (risk_amount_usd / usd_risk_per_unit) if usd_risk_per_unit > 0 else 0.0
+
+    contract_size = float(spec["contract_size"])
+    standard_lots = position_units / contract_size
+    notional_usd = position_units * (1.0 if spec["quote_currency"] == "JPY" else entry)
+    effective_leverage = notional_usd / account_balance if account_balance > 0 else 0.0
+
+    # Half-Kelly from walk-forward backtest
+    full_kelly_pct: float | None = None
+    half_kelly_raw_pct: float | None = None
+    half_kelly_capped_pct: float | None = None
+    recommended_risk_pct = risk_pct
+    kelly_note = "Insufficient backtest trades (<5); using requested risk_pct."
+
+    if backtest_report and int(backtest_report.get("total_trades", 0)) >= 5:
+        p = float(backtest_report.get("win_rate_pct", 0.0)) / 100.0
+        q = 1.0 - p
+        b = float(backtest_report.get("rules", {}).get("risk_reward", 2.0))
+        if b > 0:
+            raw_k = (p - (q / b)) * 100.0
+            full_kelly_pct = max(0.0, raw_k)
+            half_kelly_raw_pct = full_kelly_pct / 2.0
+            half_kelly_capped_pct = min(half_kelly_raw_pct, 5.0)
+            if half_kelly_capped_pct <= 0.0:
+                recommended_risk_pct = 0.0
+                kelly_note = (
+                    "Negative/zero backtest edge (Kelly <= 0%); reduce size or stand aside."
+                )
+            else:
+                recommended_risk_pct = min(risk_pct, half_kelly_capped_pct)
+                kelly_note = (
+                    "Half-Kelly positive edge confirmed; capped at min(requested risk_pct, Half-Kelly, 5%)."
+                )
+
+    rec_scale = (recommended_risk_pct / risk_pct) if risk_pct > 0 else 0.0
+
+    return {
+        "symbol": symbol,
+        "timeframe": quant_report.get("timeframe"),
+        "signal": quant_report.get("signal"),
+        "regime_mode": quant_report.get("regime_mode"),
+        "bias": bias,
+        "account_balance_usd": _safe_round(account_balance, 2),
+        "requested_risk_pct": _safe_round(risk_pct, 2),
+        "risk_amount_usd": _safe_round(risk_amount_usd, 2),
+        "entry_price": _safe_round(entry, price_dec),
+        "atr_14": _safe_round(atr_14, price_dec + 1),
+        "stop_loss": _safe_round(sl_price, price_dec),
+        "stop_distance": _safe_round(sl_dist, price_dec + 1),
+        "take_profit_1": _safe_round(tp1_price, price_dec),
+        "take_profit_2": _safe_round(tp2_price, price_dec),
+        "rr_ratio_tp1": _safe_round(tp1_dist / sl_dist, 2),
+        "rr_ratio_tp2": _safe_round(tp2_dist / sl_dist, 2),
+        "contract_size": contract_size,
+        "unit_label": spec["unit_label"],
+        "position_units": _safe_round(position_units, 4),
+        "standard_lots": _safe_round(standard_lots, 4),
+        "mini_lots": _safe_round(standard_lots * 10.0, 3),
+        "micro_lots": _safe_round(standard_lots * 100.0, 2),
+        "notional_value_usd": _safe_round(notional_usd, 2),
+        "effective_leverage": _safe_round(effective_leverage, 2),
+        "kelly_sizing": {
+            "backtest_trades": backtest_report.get("total_trades", 0) if backtest_report else 0,
+            "backtest_win_rate_pct": backtest_report.get("win_rate_pct") if backtest_report else None,
+            "backtest_expectancy_r": backtest_report.get("expectancy_r") if backtest_report else None,
+            "full_kelly_pct": _safe_round(full_kelly_pct, 2),
+            "half_kelly_raw_pct": _safe_round(half_kelly_raw_pct, 2),
+            "half_kelly_capped_pct": _safe_round(half_kelly_capped_pct, 2),
+            "recommended_risk_pct": _safe_round(recommended_risk_pct, 2),
+            "recommended_standard_lots": _safe_round(standard_lots * rec_scale, 4),
+            "note": kelly_note,
+        },
+    }
+
+
+def _pearson_corr(xs: list[float], ys: list[float]) -> float | None:
+    n = len(xs)
+    if n < 5 or n != len(ys):
+        return None
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    dx = math.sqrt(sum((x - mx) ** 2 for x in xs))
+    dy = math.sqrt(sum((y - my) ** 2 for y in ys))
+    if dx <= 1e-12 or dy <= 1e-12:
+        return None
+    return max(-1.0, min(1.0, num / (dx * dy)))
+
+
+def compute_correlation_matrix(
+    candles_by_symbol: dict[str, list[dict[str, Any]]],
+    timeframe: str,
+) -> dict[str, Any]:
+    """Compute rolling Pearson correlation matrix of log-returns & USD strength divergence proxy."""
+    symbols = list(candles_by_symbol.keys())
+
+    # Build time -> log_return map per symbol
+    ret_maps: dict[str, dict[int, float]] = {}
+    cum_ret_20: dict[str, float] = {}
+    for sym, bars in candles_by_symbol.items():
+        rmap: dict[int, float] = {}
+        for i in range(1, len(bars)):
+            c_prev = float(bars[i - 1]["close"])
+            c_curr = float(bars[i]["close"])
+            if c_prev > 0 and c_curr > 0:
+                rmap[int(bars[i]["time"])] = math.log(c_curr / c_prev)
+        ret_maps[sym] = rmap
+        if len(bars) >= 2:
+            win = min(20, len(bars) - 1)
+            c0 = float(bars[-1 - win]["close"])
+            c1 = float(bars[-1]["close"])
+            if c0 > 0 and c1 > 0:
+                cum_ret_20[sym] = ((c1 - c0) / c0) * 100.0
+
+    matrix: dict[str, dict[str, float | None]] = {s: {} for s in symbols}
+    pair_details: list[dict[str, Any]] = []
+
+    for idx_a, sym_a in enumerate(symbols):
+        for idx_b, sym_b in enumerate(symbols):
+            if sym_a == sym_b:
+                matrix[sym_a][sym_b] = 1.0
+                continue
+            common_ts = sorted(set(ret_maps[sym_a].keys()) & set(ret_maps[sym_b].keys()))
+            xs = [ret_maps[sym_a][t] for t in common_ts]
+            ys = [ret_maps[sym_b][t] for t in common_ts]
+            corr = _pearson_corr(xs, ys)
+            rounded = _safe_round(corr, 4)
+            matrix[sym_a][sym_b] = rounded
+            if idx_a < idx_b and rounded is not None:
+                pair_details.append(
+                    {
+                        "pair": f"{sym_a}/{sym_b}",
+                        "symbol_a": sym_a,
+                        "symbol_b": sym_b,
+                        "correlation": rounded,
+                        "aligned_observations": len(common_ts),
+                        "relationship": (
+                            "STRONG POSITIVE"
+                            if rounded >= 0.65
+                            else (
+                                "STRONG NEGATIVE"
+                                if rounded <= -0.65
+                                else (
+                                    "MODERATE POSITIVE"
+                                    if rounded >= 0.35
+                                    else (
+                                        "MODERATE NEGATIVE"
+                                        if rounded <= -0.35
+                                        else "WEAK / UNCORRELATED"
+                                    )
+                                )
+                            )
+                        ),
+                    }
+                )
+
+    pair_details.sort(key=lambda d: abs(d["correlation"]), reverse=True)
+
+    # USD Index Strength Proxy & Gold-vs-USD Divergence
+    usd_components: list[float] = []
+    if "EURUSD" in cum_ret_20:
+        usd_components.append(-cum_ret_20["EURUSD"])
+    if "GBPUSD" in cum_ret_20:
+        usd_components.append(-cum_ret_20["GBPUSD"])
+    if "USDJPY" in cum_ret_20:
+        usd_components.append(cum_ret_20["USDJPY"])
+
+    usd_proxy_pct = (sum(usd_components) / len(usd_components)) if usd_components else None
+    xau_ret = cum_ret_20.get("XAUUSD")
+    gold_usd_div: float | None = None
+    div_label = "UNAVAILABLE"
+    if xau_ret is not None and usd_proxy_pct is not None:
+        # Normally Gold moves inversely to USD: expected XAU return ~= -usd_proxy_pct
+        # Divergence = actual XAU return - (-usd_proxy_pct) = xau_ret + usd_proxy_pct
+        gold_usd_div = xau_ret + usd_proxy_pct
+        if gold_usd_div >= 0.35:
+            div_label = "BULLISH GOLD DIVERGENCE (Gold outperforming USD strength)"
+        elif gold_usd_div <= -0.35:
+            div_label = "BEARISH GOLD DIVERGENCE (Gold lagging USD weakness)"
+        else:
+            div_label = "ALIGNED WITH USD MACRO"
+
+    return {
+        "timeframe": timeframe,
+        "symbols_included": symbols,
+        "matrix": matrix,
+        "strongest_pairs": pair_details,
+        "usd_divergence_proxy": {
+            "lookback_bars": 20,
+            "usd_strength_proxy_pct": _safe_round(usd_proxy_pct, 3),
+            "symbol_returns_pct": {k: _safe_round(v, 3) for k, v in cum_ret_20.items()},
+            "gold_vs_usd_divergence_pct": _safe_round(gold_usd_div, 3),
+            "divergence_signal": div_label,
+        },
     }

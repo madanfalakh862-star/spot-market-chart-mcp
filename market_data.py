@@ -20,7 +20,12 @@ from config import (
     normalize_symbol,
     normalize_timeframe,
 )
-from quant_engine import compute_quant_analysis
+from quant_engine import (
+    compute_correlation_matrix,
+    compute_position_sizing,
+    compute_quant_analysis,
+    run_walk_forward_backtest,
+)
 
 _PREFERRED_SPREAD_PROFILES: tuple[str, ...] = ("prime", "elite", "premium", "standard")
 
@@ -751,14 +756,18 @@ class MarketDataService:
                 fmap = {f["key"]: f["value"] for f in res["formulas"]}
                 summary_by_tf[tf] = {
                     "composite_score": res["composite_score"],
+                    "confidence_pct": res["confidence_pct"],
                     "signal": res["signal"],
                     "regime": res["regime"],
+                    "regime_mode": res["regime_mode"],
                     "last_price": res["last_price"],
                     "rsi_14": fmap.get("RSI_14"),
                     "adx_14": fmap.get("ADX_14"),
                     "hurst_exponent": fmap.get("HURST_EXPONENT"),
                     "atr_pct": fmap.get("ATR_PCT"),
                     "zscore_20": fmap.get("ZSCORE_20"),
+                    "structure_bias": res.get("market_structure", {}).get("structure_bias"),
+                    "latest_bos_choch": res.get("market_structure", {}).get("latest_bos_choch"),
                     "risk_plan": res["risk_plan"],
                 }
 
@@ -783,6 +792,130 @@ class MarketDataService:
             "timeframes": summary_by_tf,
             "errors": errors,
         }
+
+    async def backtest_quant_strategy(
+        self,
+        symbol: str = "XAUUSD",
+        timeframe: str = "H1",
+        lookback: int = 500,
+        risk_reward: float = 2.0,
+    ) -> dict[str, Any]:
+        """Run no-lookahead walk-forward backtest of the 60-formula regime-adaptive strategy."""
+        norm_symbol = normalize_symbol(symbol)
+        norm_tf = normalize_timeframe(timeframe)
+        if lookback < 100 or lookback > 2000:
+            raise ValueError("lookback must be between 100 and 2000 candles.")
+        if risk_reward <= 0.2 or risk_reward > 10.0:
+            raise ValueError("risk_reward must be between 0.2 and 10.0.")
+
+        candle_payload = await self.get_candles(
+            norm_symbol, timeframe=norm_tf, count=int(lookback)
+        )
+        candles = candle_payload.get("candles") or []
+        decimals = SYMBOLS[norm_symbol]["decimals"]
+        result = run_walk_forward_backtest(
+            symbol=norm_symbol,
+            timeframe=norm_tf,
+            candles=candles,
+            risk_reward=float(risk_reward),
+            decimals=decimals,
+        )
+        result["source"] = candle_payload.get("source")
+        result["has_volume"] = candle_payload.get("has_volume", False)
+        result["volume_type"] = candle_payload.get("volume_type", "none")
+        return result
+
+    async def calculate_position_size(
+        self,
+        symbol: str = "XAUUSD",
+        account_balance: float = 10000.0,
+        risk_pct: float = 1.0,
+        timeframe: str = "H1",
+    ) -> dict[str, Any]:
+        """Calculate institutional ATR stop loss, lot/unit sizing, R:R, and Half-Kelly sizing."""
+        norm_symbol = normalize_symbol(symbol)
+        norm_tf = normalize_timeframe(timeframe)
+        if account_balance <= 0:
+            raise ValueError("account_balance must be greater than 0.")
+        if risk_pct <= 0 or risk_pct > 25.0:
+            raise ValueError("risk_pct must be between 0.01 and 25.0.")
+
+        candle_payload = await self.get_candles(
+            norm_symbol, timeframe=norm_tf, count=450
+        )
+        candles = candle_payload.get("candles") or []
+        decimals = SYMBOLS[norm_symbol]["decimals"]
+
+        quant_report = compute_quant_analysis(
+            symbol=norm_symbol,
+            timeframe=norm_tf,
+            candles=candles[-300:],
+            decimals=decimals,
+        )
+        backtest_report: dict[str, Any] | None = None
+        if len(candles) >= 80:
+            backtest_report = run_walk_forward_backtest(
+                symbol=norm_symbol,
+                timeframe=norm_tf,
+                candles=candles,
+                risk_reward=2.0,
+                decimals=decimals,
+            )
+
+        sizing = compute_position_sizing(
+            symbol=norm_symbol,
+            account_balance=float(account_balance),
+            risk_pct=float(risk_pct),
+            quant_report=quant_report,
+            backtest_report=backtest_report,
+            decimals=decimals,
+        )
+        sizing["source"] = candle_payload.get("source")
+        sizing["has_volume"] = candle_payload.get("has_volume", False)
+        sizing["volume_type"] = candle_payload.get("volume_type", "none")
+        return sizing
+
+    async def get_correlation_matrix(
+        self,
+        timeframe: str = "H1",
+        count: int = 150,
+    ) -> dict[str, Any]:
+        """Compute rolling Pearson log-return correlation matrix across all 5 Spot pairs."""
+        norm_tf = normalize_timeframe(timeframe)
+        if count < 20 or count > 1000:
+            raise ValueError("count for correlation matrix must be between 20 and 1000.")
+
+        symbols_list = list(SYMBOLS.keys())
+        results = await asyncio.gather(
+            *(self.get_candles(sym, timeframe=norm_tf, count=int(count)) for sym in symbols_list),
+            return_exceptions=True,
+        )
+
+        candles_by_symbol: dict[str, list[dict[str, Any]]] = {}
+        errors: dict[str, str] = {}
+        for sym, res in zip(symbols_list, results):
+            if isinstance(res, Exception):
+                errors[sym] = getattr(res, "detail", str(res))
+            else:
+                bars = res.get("candles") or []
+                if len(bars) >= 5:
+                    candles_by_symbol[sym] = bars
+                else:
+                    errors[sym] = "Insufficient candles for correlation"
+
+        if not candles_by_symbol:
+            raise MarketDataError(
+                "Unable to fetch candle data for any symbol to compute correlation matrix.",
+                status_code=502,
+            )
+
+        report = compute_correlation_matrix(
+            candles_by_symbol=candles_by_symbol,
+            timeframe=norm_tf,
+        )
+        report["requested_count"] = int(count)
+        report["errors"] = errors
+        return report
 
     async def get_multi_market_overview(self) -> dict[str, Any]:
         """Concurrently fetch live prices across all supported Spot symbols."""

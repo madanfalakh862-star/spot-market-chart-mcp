@@ -353,6 +353,10 @@ async def test_fastapi_rest_routes() -> None:
         assert q_json["formula_count"] == 60
         assert len(q_json["formulas"]) == 60
         assert -100.0 <= q_json["composite_score"] <= 100.0
+        assert 0.0 <= q_json["confidence_pct"] <= 100.0
+        assert q_json["regime_mode"] in {"TRENDING", "MEAN_REVERTING", "BALANCED"}
+        assert "market_structure" in q_json
+        assert "latest_bos_choch" in q_json["market_structure"]
         assert "stop_loss_1_5_atr" in q_json["risk_plan"]
 
         # Multi-timeframe Quant Confluence REST endpoint
@@ -362,43 +366,236 @@ async def test_fastapi_rest_routes() -> None:
         assert mtf_json["formula_count_per_timeframe"] == 60
         assert set(mtf_json["timeframes_analyzed"]) == {"M15", "H1", "H4", "D1"}
 
+        # Walk-forward backtest REST endpoint
+        r_bt = await client.get("/api/quant/BTCUSD/backtest?timeframe=H1&lookback=350&risk_reward=2.0")
+        assert r_bt.status_code == 200
+        bt_json = r_bt.json()
+        assert bt_json["symbol"] == "BTCUSD"
+        assert "win_rate_pct" in bt_json
+        assert "profit_factor" in bt_json
+        assert "expectancy_r" in bt_json
+        assert "max_drawdown_pct" in bt_json
+        assert "sharpe_ratio" in bt_json
+        assert len(bt_json["recent_trades"]) <= 5
 
-def test_quant_engine_60_formulas_exact() -> None:
+        # Institutional Position Sizing REST endpoint
+        r_ps = await client.get(
+            "/api/quant/BTCUSD/position-size?account_balance=10000&risk_pct=1.0&timeframe=H1"
+        )
+        assert r_ps.status_code == 200
+        ps_json = r_ps.json()
+        assert ps_json["account_balance_usd"] == 10000.0
+        assert ps_json["risk_amount_usd"] == 100.0
+        assert ps_json["position_units"] > 0
+        assert "kelly_sizing" in ps_json
+
+        # Correlation Matrix REST endpoint (must not collide with /api/quant/{symbol})
+        r_corr = await client.get("/api/quant/correlation?timeframe=H1&count=80")
+        assert r_corr.status_code == 200
+        corr_json = r_corr.json()
+        assert "matrix" in corr_json
+        assert "BTCUSD" in corr_json["symbols_included"]
+        assert "usd_divergence_proxy" in corr_json
+
+
+def _make_synthetic_candles(
+    n: int = 320,
+    start_price: float = 3700.0,
+    trend_per_bar: float = 0.25,
+    amp: float = 6.0,
+    period: float = 14.0,
+    base_ts: int = 1790000000,
+    step_sec: int = 3600,
+) -> list[dict]:
     import math
-    from quant_engine import compute_quant_analysis
 
-    # Generate 260 realistic synthetic OHLC bars
     candles = []
-    price = 3700.0
-    base_ts = 1790000000
-    for i in range(260):
-        drift = 0.45 * math.sin(i / 12.0) + 0.18
+    price = start_price
+    for i in range(n):
+        delta = trend_per_bar + amp * (
+            math.sin((i + 1) / period * 2.0 * math.pi)
+            - math.sin(i / period * 2.0 * math.pi)
+        )
         open_p = price
-        close_p = max(100.0, open_p + drift)
-        high_p = max(open_p, close_p) + 2.5
-        low_p = min(open_p, close_p) - 2.2
+        close_p = max(1.0, open_p + delta)
+        high_p = max(open_p, close_p) + abs(amp) * 0.35 + 1.2
+        low_p = max(0.5, min(open_p, close_p) - abs(amp) * 0.35 - 1.1)
         candles.append(
             {
-                "time": base_ts + i * 3600,
+                "time": base_ts + i * step_sec,
                 "open": open_p,
                 "high": high_p,
                 "low": low_p,
                 "close": close_p,
-                "volume": 1000.0 + i * 5.0,
+                "volume": 1000.0 + i * 3.0,
             }
         )
         price = close_p
+    return candles
 
+
+def test_quant_engine_60_formulas_exact() -> None:
+    from quant_engine import compute_quant_analysis
+
+    candles = _make_synthetic_candles(n=260, start_price=3700.0, trend_per_bar=0.55, amp=2.0)
     report = compute_quant_analysis("XAUUSD", "H1", candles, decimals=2)
+
     assert report["formula_count"] == 60
     assert len(report["formulas"]) == 60
-    ids = [f["id"] for f in report["formulas"]]
-    assert ids == list(range(1, 61))
-    categories = {f["category"] for f in report["formulas"]}
-    assert len(categories) == 6
-    # All 60 formulas should have numeric values with 260 bars
-    non_null = [f for f in report["formulas"] if f["value"] is not None]
-    assert len(non_null) == 60
+    assert [f["id"] for f in report["formulas"]] == list(range(1, 61))
+    assert len({f["category"] for f in report["formulas"]}) == 6
+    assert len([f for f in report["formulas"] if f["value"] is not None]) == 60
+
+    # Regime-adaptive outputs
+    assert report["regime_mode"] in {"TRENDING", "MEAN_REVERTING", "BALANCED"}
+    assert 0.0 <= report["confidence_pct"] <= 100.0
+    assert isinstance(report["top_bullish_drivers"], list)
+    assert isinstance(report["top_bearish_drivers"], list)
+    assert len(report["top_bullish_drivers"]) <= 5
+    assert len(report["top_bearish_drivers"]) <= 5
+
+    # Market structure outputs
+    ms = report["market_structure"]
+    assert ms["structure_bias"] in {"BULLISH", "BEARISH", "BULLISH_TILT", "BEARISH_TILT", "RANGING"}
+    assert "event" in ms["latest_bos_choch"]
+    assert isinstance(ms["recent_swing_highs"], list)
+    assert isinstance(ms["recent_swing_lows"], list)
+    assert ms["distance_to_support_atr"] >= 0.0
+    assert ms["distance_to_resistance_atr"] >= 0.0
+
+
+def test_regime_adaptive_trending_vs_mean_reverting() -> None:
+    from quant_engine import compute_quant_analysis
+
+    # Strong persistent uptrend -> TRENDING mode + bullish composite score
+    trend_bars = _make_synthetic_candles(
+        n=260, start_price=3500.0, trend_per_bar=1.8, amp=0.6, period=20.0
+    )
+    trend_report = compute_quant_analysis("XAUUSD", "H1", trend_bars, decimals=2)
+    assert trend_report["regime_mode"] == "TRENDING"
+    assert trend_report["composite_score"] > 30.0
+    assert len(trend_report["top_bullish_drivers"]) > 0
+
+    # Tight sideways oscillating range -> MEAN_REVERTING mode
+    chop_bars = []
+    base_ts = 1790000000
+    for i in range(260):
+        # Sharp alternating oscillation around 3750 with zero net drift
+        osc = 4.0 if (i % 2 == 0) else -4.0
+        o = 3750.0 - osc * 0.5
+        c = 3750.0 + osc * 0.5
+        chop_bars.append(
+            {
+                "time": base_ts + i * 3600,
+                "open": o,
+                "high": max(o, c) + 3.0,
+                "low": min(o, c) - 3.0,
+                "close": c,
+                "volume": 0.0,
+            }
+        )
+    chop_report = compute_quant_analysis("XAUUSD", "H1", chop_bars, decimals=2)
+    assert chop_report["regime_mode"] == "MEAN_REVERTING"
+
+
+def test_market_structure_fvg_and_bos_detection() -> None:
+    from quant_engine import compute_market_structure
+
+    base_ts = 1790000000
+    # Construct clear swing high, swing low, breakout (BOS), and an unmitigated bullish FVG
+    candles = []
+    prices = [
+        (100, 102, 99, 101),
+        (101, 104, 100, 103),
+        (103, 108, 102, 107),  # Swing high at idx 2 (108)
+        (107, 106, 101, 102),
+        (102, 103, 98, 99),
+        (99, 100, 95, 96),     # Swing low at idx 5 (95)
+        (96, 101, 96, 100),
+        (100, 104, 99, 103),
+        (103, 112, 102, 111),  # BOS above 108 + creates bullish FVG with idx 7 (high=104) and idx 9 (low=109)
+        (111, 115, 109, 114),
+        (114, 116, 112, 115),
+    ]
+    for i, (o, h, l, c) in enumerate(prices):
+        candles.append(
+            {"time": base_ts + i * 3600, "open": o, "high": h, "low": l, "close": c}
+        )
+
+    ms = compute_market_structure(candles, atr_safe=3.0, pivot_s1=108.0, pivot_r1=118.0, price_dec=2)
+    assert len(ms["recent_swing_highs"]) >= 1
+    assert len(ms["recent_swing_lows"]) >= 1
+    assert ms["latest_bos_choch"]["event"] in {"BOS", "CHoCH"}
+    assert ms["latest_bos_choch"]["direction"] == "BULLISH"
+    assert ms["active_fvg_count"] >= 1
+    assert ms["nearest_active_fvg"]["direction"] == "BULLISH"
+    assert ms["nearest_active_fvg"]["low"] == 104.0
+    assert ms["nearest_active_fvg"]["high"] == 109.0
+
+
+def test_walk_forward_backtest_and_position_sizing() -> None:
+    from quant_engine import (
+        compute_position_sizing,
+        compute_quant_analysis,
+        run_walk_forward_backtest,
+    )
+
+    candles = _make_synthetic_candles(
+        n=420, start_price=3600.0, trend_per_bar=0.45, amp=14.0, period=24.0
+    )
+    bt = run_walk_forward_backtest("XAUUSD", "H1", candles, risk_reward=2.0, decimals=2)
+    assert bt["bars_total"] == 420
+    assert bt["rules"]["execution"] == "no_lookahead_next_bar_open"
+    assert bt["total_trades"] >= 1
+    assert 0.0 <= bt["win_rate_pct"] <= 100.0
+    assert bt["max_drawdown_pct"] >= 0.0
+    assert len(bt["recent_trades"]) <= 5
+
+    q_rep = compute_quant_analysis("XAUUSD", "H1", candles[-300:], decimals=2)
+    ps_xau = compute_position_sizing(
+        "XAUUSD", account_balance=10000.0, risk_pct=1.0, quant_report=q_rep, backtest_report=bt, decimals=2
+    )
+    assert ps_xau["risk_amount_usd"] == 100.0
+    assert ps_xau["contract_size"] == 100.0
+    assert ps_xau["standard_lots"] > 0
+    assert ps_xau["rr_ratio_tp2"] == 2.0
+    assert "half_kelly_capped_pct" in ps_xau["kelly_sizing"]
+
+    # Verify USDJPY JPY->USD quote conversion sizing
+    jpy_candles = _make_synthetic_candles(
+        n=260, start_price=155.0, trend_per_bar=0.02, amp=0.5, period=18.0
+    )
+    q_jpy = compute_quant_analysis("USDJPY", "H1", jpy_candles, decimals=3)
+    ps_jpy = compute_position_sizing(
+        "USDJPY", account_balance=10000.0, risk_pct=1.0, quant_report=q_jpy, backtest_report=None, decimals=3
+    )
+    assert ps_jpy["standard_lots"] > 0
+    assert ps_jpy["notional_value_usd"] > 0
+
+
+def test_cross_market_correlation_and_usd_divergence() -> None:
+    from quant_engine import compute_correlation_matrix
+
+    base_ts = 1790000000
+    # Construct correlated series: EURUSD & GBPUSD positively correlated, USDJPY inversely correlated,
+    # XAUUSD rising strongly despite USD rising -> positive Gold-vs-USD divergence
+    eur = _make_synthetic_candles(n=100, start_price=1.10, trend_per_bar=-0.0004, amp=0.002, period=10.0, base_ts=base_ts)
+    gbp = _make_synthetic_candles(n=100, start_price=1.30, trend_per_bar=-0.0005, amp=0.0025, period=10.0, base_ts=base_ts)
+    jpy = _make_synthetic_candles(n=100, start_price=155.0, trend_per_bar=0.06, amp=-0.30, period=10.0, base_ts=base_ts)
+    xau = _make_synthetic_candles(n=100, start_price=3700.0, trend_per_bar=2.5, amp=4.0, period=10.0, base_ts=base_ts)
+    btc = _make_synthetic_candles(n=100, start_price=47000.0, trend_per_bar=25.0, amp=180.0, period=15.0, base_ts=base_ts)
+
+    res = compute_correlation_matrix(
+        {"XAUUSD": xau, "EURUSD": eur, "GBPUSD": gbp, "USDJPY": jpy, "BTCUSD": btc},
+        timeframe="H1",
+    )
+    assert len(res["symbols_included"]) == 5
+    assert res["matrix"]["EURUSD"]["GBPUSD"] > 0.9
+    assert res["matrix"]["EURUSD"]["USDJPY"] < -0.9
+    assert res["matrix"]["XAUUSD"]["XAUUSD"] == 1.0
+    assert res["usd_divergence_proxy"]["usd_strength_proxy_pct"] > 0.0
+    assert res["usd_divergence_proxy"]["gold_vs_usd_divergence_pct"] > 0.35
+    assert "BULLISH GOLD DIVERGENCE" in res["usd_divergence_proxy"]["divergence_signal"]
 
 
 def test_filter_closed_flat_bars() -> None:
@@ -534,6 +731,9 @@ async def test_fastmcp_streamable_http_end_to_end() -> None:
                 "get_multi_market_overview",
                 "get_quant_analysis",
                 "get_multi_timeframe_analysis",
+                "backtest_quant_strategy",
+                "calculate_position_size",
+                "get_correlation_matrix",
             }.issubset(tool_names)
 
             xau_res = await mcp_client.call_tool(
@@ -565,8 +765,44 @@ async def test_fastmcp_streamable_http_end_to_end() -> None:
             assert quant_data["symbol"] == "BTCUSD"
             assert quant_data["formula_count"] == 60
             assert len(quant_data["formulas"]) == 60
+            assert 0.0 <= quant_data["confidence_pct"] <= 100.0
+            assert quant_data["regime_mode"] in {"TRENDING", "MEAN_REVERTING", "BALANCED"}
+            assert "market_structure" in quant_data
             assert quant_data["has_volume"] is True
             assert quant_data["volume_type"] == "real"
+
+            # New MCP tool: backtest_quant_strategy
+            bt_res = await mcp_client.call_tool(
+                "backtest_quant_strategy",
+                {"symbol": "BTCUSD", "timeframe": "H1", "lookback": 350, "risk_reward": 2.0},
+            )
+            bt_data = json.loads(bt_res.content[0].text)
+            assert bt_data["symbol"] == "BTCUSD"
+            assert "win_rate_pct" in bt_data
+            assert "profit_factor" in bt_data
+            assert "expectancy_r" in bt_data
+            assert "sharpe_ratio" in bt_data
+
+            # New MCP tool: calculate_position_size
+            ps_res = await mcp_client.call_tool(
+                "calculate_position_size",
+                {"symbol": "BTCUSD", "account_balance": 10000.0, "risk_pct": 1.0, "timeframe": "H1"},
+            )
+            ps_data = json.loads(ps_res.content[0].text)
+            assert ps_data["symbol"] == "BTCUSD"
+            assert ps_data["risk_amount_usd"] == 100.0
+            assert ps_data["position_units"] > 0
+            assert "kelly_sizing" in ps_data
+
+            # New MCP tool: get_correlation_matrix
+            corr_res = await mcp_client.call_tool(
+                "get_correlation_matrix",
+                {"timeframe": "H1", "count": 80},
+            )
+            corr_data = json.loads(corr_res.content[0].text)
+            assert "matrix" in corr_data
+            assert "BTCUSD" in corr_data["symbols_included"]
+            assert "usd_divergence_proxy" in corr_data
 
             # Audit v4.2.7: MCP protocol must return isError=True on PAXG and invalid params
             paxg_price = await mcp_client.call_tool(
@@ -596,6 +832,20 @@ async def test_fastmcp_streamable_http_end_to_end() -> None:
                 raise_on_error=False,
             )
             assert bad_count.is_error is True
+
+            bad_ps = await mcp_client.call_tool(
+                "calculate_position_size",
+                {"symbol": "BTCUSD", "account_balance": -100.0, "risk_pct": 1.0, "timeframe": "H1"},
+                raise_on_error=False,
+            )
+            assert bad_ps.is_error is True
+
+            bad_bt = await mcp_client.call_tool(
+                "backtest_quant_strategy",
+                {"symbol": "PAXG", "timeframe": "H1", "lookback": 300, "risk_reward": 2.0},
+                raise_on_error=False,
+            )
+            assert bad_bt.is_error is True
     finally:
         proc.terminate()
         try:

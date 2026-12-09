@@ -100,6 +100,22 @@ async def api_candles(
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
 
+@app.get("/api/quant/correlation")
+async def api_quant_correlation(
+    timeframe: str = Query(default="H1"),
+    count: int = Query(default=150, ge=20, le=1000),
+) -> dict[str, Any]:
+    """Return cross-market Pearson correlation matrix and USD divergence proxy."""
+    try:
+        return await market_service.get_correlation_matrix(
+            timeframe=timeframe, count=count
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except MarketDataError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
 @app.get("/api/quant/{symbol}")
 async def api_quant(
     symbol: str,
@@ -122,6 +138,48 @@ async def api_quant_mtf(symbol: str) -> dict[str, Any]:
     """Run 60-formula quantitative confluence across M15, H1, H4, and D1."""
     try:
         return await market_service.get_multi_timeframe_analysis(symbol=symbol)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except MarketDataError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@app.get("/api/quant/{symbol}/backtest")
+async def api_quant_backtest(
+    symbol: str,
+    timeframe: str = Query(default="H1"),
+    lookback: int = Query(default=500, ge=100, le=2000),
+    risk_reward: float = Query(default=2.0, gt=0.2, le=10.0),
+) -> dict[str, Any]:
+    """Run no-lookahead walk-forward backtest of the 60-formula quant bot."""
+    try:
+        return await market_service.backtest_quant_strategy(
+            symbol=symbol,
+            timeframe=timeframe,
+            lookback=lookback,
+            risk_reward=risk_reward,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except MarketDataError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@app.get("/api/quant/{symbol}/position-size")
+async def api_quant_position_size(
+    symbol: str,
+    account_balance: float = Query(default=10000.0, gt=0),
+    risk_pct: float = Query(default=1.0, gt=0, le=25.0),
+    timeframe: str = Query(default="H1"),
+) -> dict[str, Any]:
+    """Compute ATR stop loss, lot/unit sizing, R:R ratios, and Half-Kelly risk sizing."""
+    try:
+        return await market_service.calculate_position_size(
+            symbol=symbol,
+            account_balance=account_balance,
+            risk_pct=risk_pct,
+            timeframe=timeframe,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except MarketDataError as exc:
