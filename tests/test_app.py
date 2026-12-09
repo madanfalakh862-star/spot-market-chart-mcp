@@ -380,14 +380,18 @@ async def test_fastapi_rest_routes() -> None:
 
         # Institutional Position Sizing REST endpoint
         r_ps = await client.get(
-            "/api/quant/BTCUSD/position-size?account_balance=10000&risk_pct=1.0&timeframe=H1"
+            "/api/quant/BTCUSD/position-size?account_balance=10000&risk_pct=1.0&timeframe=H1&risk_reward=3.0&lookback=350"
         )
         assert r_ps.status_code == 200
         ps_json = r_ps.json()
         assert ps_json["account_balance_usd"] == 10000.0
         assert ps_json["risk_amount_usd"] == 100.0
         assert ps_json["position_units"] > 0
+        assert ps_json["rr_ratio_target"] == 3.0
+        assert "take_profit_target" in ps_json
         assert "kelly_sizing" in ps_json
+        assert ps_json["kelly_sizing"]["risk_reward"] == 3.0
+        assert "backtest_profit_factor" in ps_json["kelly_sizing"]
 
         # Correlation Matrix REST endpoint (must not collide with /api/quant/{symbol})
         r_corr = await client.get("/api/quant/correlation?timeframe=H1&count=80")
@@ -543,7 +547,7 @@ def test_walk_forward_backtest_and_position_sizing() -> None:
     candles = _make_synthetic_candles(
         n=420, start_price=3600.0, trend_per_bar=0.45, amp=14.0, period=24.0
     )
-    bt = run_walk_forward_backtest("XAUUSD", "H1", candles, risk_reward=2.0, decimals=2)
+    bt = run_walk_forward_backtest("XAUUSD", "H1", candles, risk_reward=3.0, decimals=2)
     assert bt["bars_total"] == 420
     assert bt["rules"]["execution"] == "no_lookahead_next_bar_open"
     assert bt["total_trades"] >= 1
@@ -553,12 +557,23 @@ def test_walk_forward_backtest_and_position_sizing() -> None:
 
     q_rep = compute_quant_analysis("XAUUSD", "H1", candles[-300:], decimals=2)
     ps_xau = compute_position_sizing(
-        "XAUUSD", account_balance=10000.0, risk_pct=1.0, quant_report=q_rep, backtest_report=bt, decimals=2
+        "XAUUSD",
+        account_balance=10000.0,
+        risk_pct=1.0,
+        quant_report=q_rep,
+        backtest_report=bt,
+        decimals=2,
+        risk_reward=3.0,
     )
     assert ps_xau["risk_amount_usd"] == 100.0
     assert ps_xau["contract_size"] == 100.0
     assert ps_xau["standard_lots"] > 0
     assert ps_xau["rr_ratio_tp2"] == 2.0
+    assert ps_xau["rr_ratio_target"] == 3.0
+    assert "take_profit_target" in ps_xau
+    assert ps_xau["kelly_sizing"]["risk_reward"] == 3.0
+    assert ps_xau["kelly_sizing"]["backtest_expectancy_r"] == bt["expectancy_r"]
+    assert ps_xau["kelly_sizing"]["backtest_profit_factor"] == bt["profit_factor"]
     assert "half_kelly_capped_pct" in ps_xau["kelly_sizing"]
 
     # Verify USDJPY JPY->USD quote conversion sizing
@@ -640,6 +655,142 @@ def test_filter_closed_flat_bars() -> None:
         ts("2026-12-04 00:00"),
         ts("2026-12-07 00:00"),
     ]
+
+    # XAUUSD daily 1-hour rollover break (17:00-18:00 NY = 22:00-23:00 UTC in EST, 21:00-22:00 UTC in EDT)
+    raw_xau_m15_est = [
+        {"time": ts("2026-12-08 21:45"), "open": 3760.0, "high": 3765.0, "low": 3758.0, "close": 3759.2},
+        # Daily rollover bars (even with tiny synthetic high != low must be dropped)
+        {"time": ts("2026-12-08 22:00"), "open": 3759.0, "high": 3759.5, "low": 3758.9, "close": 3759.3},
+        {"time": ts("2026-12-08 22:15"), "open": 3759.3, "high": 3759.8, "low": 3759.2, "close": 3759.4},
+        {"time": ts("2026-12-08 22:30"), "open": 3759.4, "high": 3759.9, "low": 3759.3, "close": 3759.6},
+        {"time": ts("2026-12-08 22:45"), "open": 3759.6, "high": 3759.8, "low": 3759.5, "close": 3759.7},
+        # Market reopens 23:00 UTC (18:00 EST) -> must keep
+        {"time": ts("2026-12-08 23:00"), "open": 3759.8, "high": 3766.0, "low": 3757.0, "close": 3764.0},
+    ]
+    cleaned_xau_est = _filter_closed_flat_bars(
+        raw_xau_m15_est, timeframe="M15", preserve_last_live=True, symbol="XAUUSD"
+    )
+    assert [c["time"] for c in cleaned_xau_est] == [
+        ts("2026-12-08 21:45"),
+        ts("2026-12-08 23:00"),
+    ]
+
+    # Summer DST (EDT): 2026-07-07 (Tuesday) 21:00-21:45 UTC = 17:00-17:45 EDT -> must drop for XAUUSD
+    raw_xau_m15_edt = [
+        {"time": ts("2026-07-07 20:45"), "open": 3700.0, "high": 3705.0, "low": 3698.0, "close": 3702.0},
+        {"time": ts("2026-07-07 21:00"), "open": 3702.0, "high": 3702.6, "low": 3701.8, "close": 3702.1},
+        {"time": ts("2026-07-07 21:45"), "open": 3702.1, "high": 3702.4, "low": 3701.9, "close": 3702.2},
+        {"time": ts("2026-07-07 22:00"), "open": 3702.2, "high": 3709.0, "low": 3701.0, "close": 3707.5},
+    ]
+    cleaned_xau_edt = _filter_closed_flat_bars(
+        raw_xau_m15_edt, timeframe="M15", preserve_last_live=True, symbol="XAUUSD"
+    )
+    assert [c["time"] for c in cleaned_xau_edt] == [
+        ts("2026-07-07 20:45"),
+        ts("2026-07-07 22:00"),
+    ]
+
+    # FX (EURUSD) holiday / paused-feed micro-flat streak (>=3 consecutive bars <= 0.3 pip) must drop,
+    # while normal active 22:00 UTC bars are preserved
+    raw_eur_m15 = [
+        {"time": ts("2026-12-08 22:00"), "open": 1.08900, "high": 1.08935, "low": 1.08890, "close": 1.08920},
+        # 3 consecutive dead micro-flat bars (<= 0.00003 range) -> dropped
+        {"time": ts("2026-12-08 22:15"), "open": 1.08920, "high": 1.08922, "low": 1.08920, "close": 1.08921},
+        {"time": ts("2026-12-08 22:30"), "open": 1.08921, "high": 1.08922, "low": 1.08920, "close": 1.08920},
+        {"time": ts("2026-12-08 22:45"), "open": 1.08920, "high": 1.08921, "low": 1.08919, "close": 1.08920},
+        {"time": ts("2026-12-08 23:00"), "open": 1.08920, "high": 1.08960, "low": 1.08910, "close": 1.08950},
+    ]
+    cleaned_eur = _filter_closed_flat_bars(
+        raw_eur_m15, timeframe="M15", preserve_last_live=True, symbol="EURUSD"
+    )
+    assert [c["time"] for c in cleaned_eur] == [
+        ts("2026-12-08 22:00"),
+        ts("2026-12-08 23:00"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_xauusd_daily_rollover_closed_sync_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timezone
+
+    monkeypatch.setenv("TWELVEDATA_API_KEY", "test-td-rollover")
+    # Swissquote froze at exact 2026-12-09T22:00:00.079Z (17:00 NY Spot Gold daily break)
+    frozen_ms = int(
+        datetime(2026, 12, 9, 22, 0, 0, 79000, tzinfo=timezone.utc).timestamp() * 1000
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "api.twelvedata.com" in url_str:
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ok",
+                    "values": [
+                        # Synthetic rollover bars during 22:00-22:45 UTC (must be dropped)
+                        {
+                            "datetime": "2026-12-09 22:45:00",
+                            "open": "3833.68",
+                            "high": "3833.94",
+                            "low": "3833.28",
+                            "close": "3833.28",
+                        },
+                        {
+                            "datetime": "2026-12-09 22:00:00",
+                            "open": "3833.00",
+                            "high": "3834.21",
+                            "low": "3832.48",
+                            "close": "3833.29",
+                        },
+                        # Last real active bar before break (21:45 UTC)
+                        {
+                            "datetime": "2026-12-09 21:45:00",
+                            "open": "3838.00",
+                            "high": "3842.00",
+                            "low": "3831.00",
+                            "close": "3835.50",
+                        },
+                        {
+                            "datetime": "2026-12-09 21:30:00",
+                            "open": "3834.00",
+                            "high": "3840.00",
+                            "low": "3832.00",
+                            "close": "3838.00",
+                        },
+                    ],
+                },
+            )
+        if "swissquote.com" in url_str:
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "topo": {"platform": "SwissquoteLtd", "server": "Live5"},
+                        "spreadProfilePrices": [
+                            {"spreadProfile": "prime", "bid": 3832.96, "ask": 3833.59}
+                        ],
+                        "ts": frozen_ms,
+                    }
+                ],
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        svc = MarketDataService(http_client=client)
+        quote = await svc.get_live_price("XAUUSD")
+        assert quote["market_closed"] is True
+        assert quote["market_status"] == "CLOSED"
+        assert "rollover" in (quote["market_closed_reason"] or "").lower()
+
+        res = await svc.get_candles("XAUUSD", "M15", count=10)
+        assert res["market_closed"] is True
+        assert res["market_status"] == "CLOSED"
+        assert res["synced_with_live"] is False
+        # Rollover bars dropped; last candle stays intact at 21:45 UTC without being overwritten
+        assert res["count"] == 2
+        assert res["candles"][-1]["close"] == 3835.50
 
 
 @pytest.mark.asyncio
@@ -774,7 +925,7 @@ async def test_fastmcp_streamable_http_end_to_end() -> None:
             # New MCP tool: backtest_quant_strategy
             bt_res = await mcp_client.call_tool(
                 "backtest_quant_strategy",
-                {"symbol": "BTCUSD", "timeframe": "H1", "lookback": 350, "risk_reward": 2.0},
+                {"symbol": "BTCUSD", "timeframe": "H1", "lookback": 350, "risk_reward": 3.0},
             )
             bt_data = json.loads(bt_res.content[0].text)
             assert bt_data["symbol"] == "BTCUSD"
@@ -783,16 +934,28 @@ async def test_fastmcp_streamable_http_end_to_end() -> None:
             assert "expectancy_r" in bt_data
             assert "sharpe_ratio" in bt_data
 
-            # New MCP tool: calculate_position_size
+            # New MCP tool: calculate_position_size (default risk_reward=3.0 matches backtest above)
             ps_res = await mcp_client.call_tool(
                 "calculate_position_size",
-                {"symbol": "BTCUSD", "account_balance": 10000.0, "risk_pct": 1.0, "timeframe": "H1"},
+                {
+                    "symbol": "BTCUSD",
+                    "account_balance": 10000.0,
+                    "risk_pct": 1.0,
+                    "timeframe": "H1",
+                    "lookback": 350,
+                },
             )
             ps_data = json.loads(ps_res.content[0].text)
             assert ps_data["symbol"] == "BTCUSD"
             assert ps_data["risk_amount_usd"] == 100.0
             assert ps_data["position_units"] > 0
+            assert ps_data["rr_ratio_target"] == 3.0
+            assert "take_profit_target" in ps_data
             assert "kelly_sizing" in ps_data
+            assert ps_data["kelly_sizing"]["risk_reward"] == 3.0
+            assert ps_data["kelly_sizing"]["backtest_trades"] == bt_data["total_trades"]
+            assert ps_data["kelly_sizing"]["backtest_expectancy_r"] == bt_data["expectancy_r"]
+            assert ps_data["kelly_sizing"]["backtest_profit_factor"] == bt_data["profit_factor"]
 
             # New MCP tool: get_correlation_matrix
             corr_res = await mcp_client.call_tool(
@@ -839,6 +1002,19 @@ async def test_fastmcp_streamable_http_end_to_end() -> None:
                 raise_on_error=False,
             )
             assert bad_ps.is_error is True
+
+            bad_ps_rr = await mcp_client.call_tool(
+                "calculate_position_size",
+                {
+                    "symbol": "BTCUSD",
+                    "account_balance": 10000.0,
+                    "risk_pct": 1.0,
+                    "timeframe": "H1",
+                    "risk_reward": 0.0,
+                },
+                raise_on_error=False,
+            )
+            assert bad_ps_rr.is_error is True
 
             bad_bt = await mcp_client.call_tool(
                 "backtest_quant_strategy",

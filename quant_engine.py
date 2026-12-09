@@ -1639,12 +1639,15 @@ def compute_position_sizing(
     quant_report: dict[str, Any],
     backtest_report: dict[str, Any] | None = None,
     decimals: int = 2,
+    risk_reward: float = 3.0,
 ) -> dict[str, Any]:
     """Compute institutional ATR-based stop loss, exact lot/unit sizing, R:R, and Half-Kelly."""
     if account_balance <= 0:
         raise ValueError("account_balance must be greater than 0.")
     if risk_pct <= 0 or risk_pct > 25.0:
         raise ValueError("risk_pct must be between 0.01 and 25.0.")
+    if risk_reward <= 0.2 or risk_reward > 10.0:
+        raise ValueError("risk_reward must be between 0.2 and 10.0.")
 
     spec = _CONTRACT_SPECS.get(
         symbol,
@@ -1665,9 +1668,11 @@ def compute_position_sizing(
     sl_dist = 1.5 * atr_14
     tp1_dist = 2.0 * atr_14
     tp2_dist = 3.0 * atr_14
+    tp_target_dist = float(risk_reward) * sl_dist
     sl_price = entry - direction_mult * sl_dist
     tp1_price = entry + direction_mult * tp1_dist
     tp2_price = entry + direction_mult * tp2_dist
+    tp_target_price = entry + direction_mult * tp_target_dist
 
     risk_amount_usd = account_balance * (risk_pct / 100.0)
     # Convert 1 unit of quote currency PnL into USD
@@ -1680,17 +1685,22 @@ def compute_position_sizing(
     notional_usd = position_units * (1.0 if spec["quote_currency"] == "JPY" else entry)
     effective_leverage = notional_usd / account_balance if account_balance > 0 else 0.0
 
-    # Half-Kelly from walk-forward backtest
+    # Half-Kelly from walk-forward backtest using matching risk_reward
     full_kelly_pct: float | None = None
     half_kelly_raw_pct: float | None = None
     half_kelly_capped_pct: float | None = None
     recommended_risk_pct = risk_pct
     kelly_note = "Insufficient backtest trades (<5); using requested risk_pct."
+    kelly_rr = float(
+        backtest_report.get("rules", {}).get("risk_reward", risk_reward)
+        if backtest_report
+        else risk_reward
+    )
 
     if backtest_report and int(backtest_report.get("total_trades", 0)) >= 5:
         p = float(backtest_report.get("win_rate_pct", 0.0)) / 100.0
         q = 1.0 - p
-        b = float(backtest_report.get("rules", {}).get("risk_reward", 2.0))
+        b = kelly_rr
         if b > 0:
             raw_k = (p - (q / b)) * 100.0
             full_kelly_pct = max(0.0, raw_k)
@@ -1699,12 +1709,12 @@ def compute_position_sizing(
             if half_kelly_capped_pct <= 0.0:
                 recommended_risk_pct = 0.0
                 kelly_note = (
-                    "Negative/zero backtest edge (Kelly <= 0%); reduce size or stand aside."
+                    f"Negative/zero backtest edge at RR {b:.2f} (Kelly <= 0%); reduce size or stand aside."
                 )
             else:
                 recommended_risk_pct = min(risk_pct, half_kelly_capped_pct)
                 kelly_note = (
-                    "Half-Kelly positive edge confirmed; capped at min(requested risk_pct, Half-Kelly, 5%)."
+                    f"Half-Kelly positive edge confirmed at RR {b:.2f}; capped at min(requested risk_pct, Half-Kelly, 5%)."
                 )
 
     rec_scale = (recommended_risk_pct / risk_pct) if risk_pct > 0 else 0.0
@@ -1724,8 +1734,10 @@ def compute_position_sizing(
         "stop_distance": _safe_round(sl_dist, price_dec + 1),
         "take_profit_1": _safe_round(tp1_price, price_dec),
         "take_profit_2": _safe_round(tp2_price, price_dec),
+        "take_profit_target": _safe_round(tp_target_price, price_dec),
         "rr_ratio_tp1": _safe_round(tp1_dist / sl_dist, 2),
         "rr_ratio_tp2": _safe_round(tp2_dist / sl_dist, 2),
+        "rr_ratio_target": _safe_round(risk_reward, 2),
         "contract_size": contract_size,
         "unit_label": spec["unit_label"],
         "position_units": _safe_round(position_units, 4),
@@ -1735,8 +1747,10 @@ def compute_position_sizing(
         "notional_value_usd": _safe_round(notional_usd, 2),
         "effective_leverage": _safe_round(effective_leverage, 2),
         "kelly_sizing": {
+            "risk_reward": _safe_round(kelly_rr, 2),
             "backtest_trades": backtest_report.get("total_trades", 0) if backtest_report else 0,
             "backtest_win_rate_pct": backtest_report.get("win_rate_pct") if backtest_report else None,
+            "backtest_profit_factor": backtest_report.get("profit_factor") if backtest_report else None,
             "backtest_expectancy_r": backtest_report.get("expectancy_r") if backtest_report else None,
             "full_kelly_pct": _safe_round(full_kelly_pct, 2),
             "half_kelly_raw_pct": _safe_round(half_kelly_raw_pct, 2),

@@ -171,6 +171,8 @@ async def api_quant_position_size(
     account_balance: float = Query(default=10000.0, gt=0),
     risk_pct: float = Query(default=1.0, gt=0, le=25.0),
     timeframe: str = Query(default="H1"),
+    risk_reward: float = Query(default=3.0, gt=0.2, le=10.0),
+    lookback: int = Query(default=500, ge=100, le=2000),
 ) -> dict[str, Any]:
     """Compute ATR stop loss, lot/unit sizing, R:R ratios, and Half-Kelly risk sizing."""
     try:
@@ -179,6 +181,8 @@ async def api_quant_position_size(
             account_balance=account_balance,
             risk_pct=risk_pct,
             timeframe=timeframe,
+            risk_reward=risk_reward,
+            lookback=lookback,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

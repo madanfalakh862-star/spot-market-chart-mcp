@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import time
 from typing import Any
+
+try:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+except ImportError:  # pragma: no cover
+    ZoneInfo = None  # type: ignore[assignment]
+    ZoneInfoNotFoundError = Exception  # type: ignore[assignment,misc]
 
 import httpx
 
@@ -28,6 +34,18 @@ from quant_engine import (
 )
 
 _PREFERRED_SPREAD_PROFILES: tuple[str, ...] = ("prime", "elite", "premium", "standard")
+_INTRADAY_TIMEFRAMES: frozenset[str] = frozenset({"M1", "M5", "M15", "H1"})
+_DEAD_FLAT_EPS: dict[str, float] = {
+    "XAUUSD": 0.15,
+    "EURUSD": 0.00003,
+    "GBPUSD": 0.00003,
+    "USDJPY": 0.003,
+}
+
+try:
+    _NY_TZ = ZoneInfo("America/New_York") if ZoneInfo is not None else None
+except ZoneInfoNotFoundError:  # pragma: no cover - minimal Docker image without tzdata
+    _NY_TZ = None
 
 
 class MarketDataError(Exception):
@@ -47,6 +65,22 @@ def _iso_from_ms(timestamp_ms: int) -> str:
     )
 
 
+def _to_ny_datetime(ts: int) -> datetime:
+    """Convert Unix epoch seconds to America/New_York local time (DST-aware with pure-Python fallback)."""
+    utc_dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+    if _NY_TZ is not None:
+        return utc_dt.astimezone(_NY_TZ)
+
+    # Pure-Python US Eastern DST fallback (2nd Sunday of March 07:00 UTC -> 1st Sunday of Nov 06:00 UTC)
+    year = utc_dt.year
+    mar1 = datetime(year, 3, 1, tzinfo=timezone.utc)
+    dst_start = mar1 + timedelta(days=(6 - mar1.weekday()) % 7 + 7, hours=7)
+    nov1 = datetime(year, 11, 1, tzinfo=timezone.utc)
+    dst_end = nov1 + timedelta(days=(6 - nov1.weekday()) % 7, hours=6)
+    offset_hours = -4 if dst_start <= utc_dt < dst_end else -5
+    return utc_dt.astimezone(timezone(timedelta(hours=offset_hours)))
+
+
 def _parse_twelvedata_datetime(raw_dt: str) -> int:
     """Parse Twelve Data UTC datetime string into Unix epoch seconds."""
     text = str(raw_dt).strip()
@@ -64,48 +98,121 @@ def _parse_twelvedata_datetime(raw_dt: str) -> int:
     return int(dt.astimezone(timezone.utc).timestamp())
 
 
-def _is_fx_weekend_closed(ts: int, timeframe: str) -> bool:
-    """Return True if timestamp falls inside global Spot FX/Gold weekend closure."""
-    dt = datetime.fromtimestamp(ts, tz=timezone.utc)
-    wd = dt.weekday()  # Mon=0 .. Fri=4, Sat=5, Sun=6
+def _is_fx_market_closed(
+    symbol: str,
+    ts: int,
+    timeframe: str = "M15",
+) -> tuple[bool, str | None]:
+    """Return (is_closed, reason) for Spot FX/Gold weekend and daily rollover closures (America/New_York).
+
+    - BTCUSD trades 24/7 (never closed).
+    - D1 bars: Saturday & Sunday are dropped.
+    - Weekend closure (DST-aware via America/New_York):
+      - Spot FX (EURUSD, GBPUSD, USDJPY): Fri 17:00 NY -> Sun 17:00 NY.
+      - Spot Gold (XAUUSD): Fri 17:00 NY -> Sun 18:00 NY.
+    - Daily rollover/maintenance break (intraday M1/M5/M15/H1 and LIVE):
+      - Spot Gold (XAUUSD): Mon-Thu 17:00-18:00 NY (22:00-23:00 UTC EST / 21:00-22:00 UTC EDT).
+    """
+    sym = symbol.upper()
+    if sym == "BTCUSD":
+        return False, None
+
     if timeframe == "D1":
-        return wd in (5, 6)
+        utc_dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+        if utc_dt.weekday() in (5, 6):
+            return True, "Weekend market closure"
+        return False, None
+
+    ny_dt = _to_ny_datetime(ts)
+    wd = ny_dt.weekday()  # Mon=0 .. Fri=4, Sat=5, Sun=6
+    hour = ny_dt.hour
+
+    # Weekend closure
     if wd == 5:
-        return True
-    if wd == 4 and dt.hour >= 22:
-        return True
-    if wd == 6 and dt.hour < 22:
-        return True
-    return False
+        return True, "Weekend market closure"
+    if wd == 4 and hour >= 17:
+        return True, "Weekend market closure"
+    if wd == 6:
+        reopen_hour = 18 if sym == "XAUUSD" else 17
+        if hour < reopen_hour:
+            return True, "Weekend market closure"
+
+    # Spot Gold daily 1-hour rollover/maintenance break (17:00-18:00 NY, Mon-Thu)
+    if sym == "XAUUSD" and (timeframe in _INTRADAY_TIMEFRAMES or timeframe == "LIVE"):
+        if wd in (0, 1, 2, 3) and hour == 17:
+            return True, "Daily Spot Gold rollover break (17:00–18:00 NY)"
+
+    return False, None
+
+
+def _is_fx_weekend_closed(ts: int, timeframe: str, symbol: str = "EURUSD") -> bool:
+    """Backward-compatible helper returning True when timestamp falls inside closed Spot FX/Gold hours."""
+    closed, _ = _is_fx_market_closed(symbol=symbol, ts=ts, timeframe=timeframe)
+    return closed
 
 
 def _filter_closed_flat_bars(
     candles: list[dict[str, Any]],
     timeframe: str = "M15",
     preserve_last_live: bool = True,
+    symbol: str = "EURUSD",
 ) -> list[dict[str, Any]]:
-    """Filter weekend closed-market bars and flat bars (high == low) for FX/XAUUSD.
+    """Filter closed-market bars, zero-range flat bars, and dead-feed flat streaks for FX/XAUUSD.
 
-    - Removes timestamps inside global Spot weekend closure (Fri 22:00 UTC – Sun 22:00 UTC,
-      and Sat/Sun daily bars on D1).
-    - Removes zero-range flat bars (`high == low`), except optionally the very last
-      currently forming live candle (`preserve_last_live=True`).
+    - Removes DST-aware weekend closure bars (Fri 17:00 NY – Sun 17:00/18:00 NY, Sat/Sun on D1).
+    - Removes Spot Gold (XAUUSD) daily 1-hour maintenance/rollover break bars (17:00–18:00 NY)
+      on intraday timeframes (M1, M5, M15, H1).
+    - Removes zero-range flat bars (`high == low`), except optionally the very last currently
+      forming live candle when the market is open (`preserve_last_live=True`).
+    - Removes streaks of >=3 consecutive ultra-flat dead-market bars (holidays / feed freeze)
+      on intraday timeframes where bar range <= sub-spread epsilon.
     - Never applied to 24/7 crypto symbols like BTCUSD.
     """
     if not candles:
         return candles
 
+    sym = symbol.upper()
+    if sym == "BTCUSD":
+        return candles
+
     last_idx = len(candles) - 1
-    cleaned: list[dict[str, Any]] = []
+    stage1: list[dict[str, Any]] = []
     for idx, c in enumerate(candles):
-        if _is_fx_weekend_closed(int(c["time"]), timeframe):
+        closed, _ = _is_fx_market_closed(sym, int(c["time"]), timeframe)
+        if closed:
             continue
         is_flat = abs(float(c["high"]) - float(c["low"])) <= 1e-9
         if is_flat and not (preserve_last_live and idx == last_idx):
             continue
-        cleaned.append(c)
+        stage1.append(c)
 
-    return cleaned if cleaned else candles
+    if not stage1:
+        return candles
+
+    # Drop >=3 consecutive micro-flat dead-market bars (e.g. weekday holidays / paused feed)
+    dead_eps = _DEAD_FLAT_EPS.get(sym)
+    if dead_eps is not None and timeframe in _INTRADAY_TIMEFRAMES and len(stage1) >= 3:
+        keep = [True] * len(stage1)
+        run_start = 0
+        n = len(stage1)
+        while run_start < n:
+            if (float(stage1[run_start]["high"]) - float(stage1[run_start]["low"])) <= dead_eps:
+                run_end = run_start + 1
+                while (
+                    run_end < n
+                    and (float(stage1[run_end]["high"]) - float(stage1[run_end]["low"])) <= dead_eps
+                ):
+                    run_end += 1
+                if (run_end - run_start) >= 3:
+                    for k in range(run_start, run_end):
+                        keep[k] = False
+                run_start = run_end
+            else:
+                run_start += 1
+        cleaned = [bar for bar, ok in zip(stage1, keep) if ok]
+        return cleaned if cleaned else stage1
+
+    return stage1
 
 
 def parse_swissquote_payload(payload: Any, symbol: str, decimals: int) -> dict[str, Any]:
@@ -182,6 +289,11 @@ def parse_swissquote_payload(payload: Any, symbol: str, decimals: int) -> dict[s
     except (TypeError, ValueError):
         timestamp_ms = int(time.time() * 1000)
 
+    quote_ts_sec = timestamp_ms // 1000
+    market_closed, closed_reason = _is_fx_market_closed(
+        symbol=symbol, ts=quote_ts_sec, timeframe="LIVE"
+    )
+
     return {
         "symbol": symbol,
         "bid": bid,
@@ -194,6 +306,9 @@ def parse_swissquote_payload(payload: Any, symbol: str, decimals: int) -> dict[s
         "source": "Swissquote Public Feed (Spot)",
         "timestamp_ms": timestamp_ms,
         "timestamp_iso": _iso_from_ms(timestamp_ms),
+        "market_closed": market_closed,
+        "market_status": "CLOSED" if market_closed else "OPEN",
+        "market_closed_reason": closed_reason,
     }
 
 
@@ -259,7 +374,29 @@ class MarketDataService:
                 f"Swissquote returned invalid JSON for {symbol}."
             ) from exc
 
-        return parse_swissquote_payload(payload, symbol=symbol, decimals=cfg["decimals"])
+        parsed = parse_swissquote_payload(payload, symbol=symbol, decimals=cfg["decimals"])
+
+        # For live production requests (no injected mock client), also check current UTC clock
+        # for scheduled rollover/weekend closure and >180s stale feed freezes (e.g. bank holidays).
+        if self._external_client is None and not parsed["market_closed"]:
+            now_sec = int(time.time())
+            now_closed, now_reason = _is_fx_market_closed(
+                symbol=symbol, ts=now_sec, timeframe="LIVE"
+            )
+            if now_closed:
+                parsed["market_closed"] = True
+                parsed["market_status"] = "CLOSED"
+                parsed["market_closed_reason"] = now_reason
+            else:
+                quote_age_sec = now_sec - (parsed["timestamp_ms"] // 1000)
+                if quote_age_sec > 180:
+                    parsed["market_closed"] = True
+                    parsed["market_status"] = "CLOSED"
+                    parsed["market_closed_reason"] = (
+                        f"Market feed paused (last tick {int(quote_age_sec // 60)}m ago)"
+                    )
+
+        return parsed
 
     async def _binance_get(
         self, path: str, params: dict[str, Any]
@@ -450,6 +587,7 @@ class MarketDataService:
         effective_ttl = 300.0 if before_key is not None else self.cache_ttl
         now_mono = time.monotonic()
 
+        required_buffer = max(int(count) + 120, int(count * 1.65))
         cached_entry = self._candle_cache.get(cache_key)
         cache_hit = (
             cached_entry is not None
@@ -457,7 +595,7 @@ class MarketDataService:
             and (
                 len(cached_entry["candles"]) >= count
                 or cached_entry["fetched_outputsize"] >= 5000
-                or cached_entry["fetched_outputsize"] >= max(count + 80, int(count * 1.4))
+                or cached_entry["fetched_outputsize"] >= required_buffer
             )
         )
 
@@ -471,7 +609,7 @@ class MarketDataService:
                     and (
                         len(cached_entry["candles"]) >= count
                         or cached_entry["fetched_outputsize"] >= 5000
-                        or cached_entry["fetched_outputsize"] >= max(count + 80, int(count * 1.4))
+                        or cached_entry["fetched_outputsize"] >= required_buffer
                     )
                 ):
                     cache_hit = True
@@ -483,8 +621,8 @@ class MarketDataService:
                             status_code=503,
                         )
 
-                    # Request extra buffer so requested `count` is still met after weekend/flat filtering
-                    fetch_size = min(max(int(count) + 80, int(count * 1.4), 220), 5000)
+                    # Request extra buffer so requested `count` is still met after weekend + daily rollover filtering
+                    fetch_size = min(max(required_buffer, 260), 5000)
                     params: dict[str, Any] = {
                         "symbol": cfg["twelvedata_symbol"],
                         "interval": tf_cfg["twelvedata"],
@@ -594,10 +732,16 @@ class MarketDataService:
                                 except (KeyError, TypeError, ValueError):
                                     continue
 
+                            now_closed = (
+                                _is_fx_market_closed(symbol, int(time.time()), "LIVE")[0]
+                                if self._external_client is None
+                                else False
+                            )
                             sorted_candles = _filter_closed_flat_bars(
                                 [by_time[t] for t in sorted(by_time.keys())],
                                 timeframe=timeframe,
-                                preserve_last_live=(before_key is None),
+                                preserve_last_live=(before_key is None and not now_closed),
+                                symbol=symbol,
                             )
                             if not sorted_candles:
                                 if before_key is not None:
@@ -635,6 +779,8 @@ class MarketDataService:
         live_price: float | None = candles[-1]["close"] if candles else None
         live_bid: float | None = None
         live_ask: float | None = None
+        market_closed = False
+        market_closed_reason: str | None = None
 
         if before_key is None:
             try:
@@ -643,7 +789,16 @@ class MarketDataService:
                 live_bid = live_quote["bid"]
                 live_ask = live_quote["ask"]
                 live_price = live_mid
-                if candles:
+                market_closed = bool(live_quote.get("market_closed", False))
+                market_closed_reason = live_quote.get("market_closed_reason")
+
+                if market_closed:
+                    # Drop any trailing zero-range bar if market is closed and skip overwriting
+                    # the last active candle with a frozen/stale quote.
+                    while len(candles) > 1 and abs(candles[-1]["high"] - candles[-1]["low"]) <= 1e-9:
+                        candles.pop()
+                    synced_with_live = False
+                elif candles:
                     last = candles[-1]
                     last["close"] = live_mid
                     last["high"] = max(last["high"], live_mid)
@@ -661,10 +816,17 @@ class MarketDataService:
             "has_more": len(candles) >= min(count, 20),
             "has_volume": has_volume,
             "volume_type": "real" if has_volume else "none",
+            "market_closed": market_closed,
+            "market_status": "CLOSED" if market_closed else "OPEN",
+            "market_closed_reason": market_closed_reason,
             "source": (
                 "Twelve Data API (Historical)"
                 if before_key is not None
-                else "Twelve Data API + Swissquote Live Sync"
+                else (
+                    "Twelve Data API (Market Closed)"
+                    if market_closed
+                    else "Twelve Data API + Swissquote Live Sync"
+                )
             ),
             "cached": cache_hit,
             "cache_ttl_seconds": effective_ttl,
@@ -831,6 +993,8 @@ class MarketDataService:
         account_balance: float = 10000.0,
         risk_pct: float = 1.0,
         timeframe: str = "H1",
+        risk_reward: float = 3.0,
+        lookback: int = 500,
     ) -> dict[str, Any]:
         """Calculate institutional ATR stop loss, lot/unit sizing, R:R, and Half-Kelly sizing."""
         norm_symbol = normalize_symbol(symbol)
@@ -839,9 +1003,13 @@ class MarketDataService:
             raise ValueError("account_balance must be greater than 0.")
         if risk_pct <= 0 or risk_pct > 25.0:
             raise ValueError("risk_pct must be between 0.01 and 25.0.")
+        if risk_reward <= 0.2 or risk_reward > 10.0:
+            raise ValueError("risk_reward must be between 0.2 and 10.0.")
+        if lookback < 100 or lookback > 2000:
+            raise ValueError("lookback must be between 100 and 2000 candles.")
 
         candle_payload = await self.get_candles(
-            norm_symbol, timeframe=norm_tf, count=450
+            norm_symbol, timeframe=norm_tf, count=int(lookback)
         )
         candles = candle_payload.get("candles") or []
         decimals = SYMBOLS[norm_symbol]["decimals"]
@@ -858,7 +1026,7 @@ class MarketDataService:
                 symbol=norm_symbol,
                 timeframe=norm_tf,
                 candles=candles,
-                risk_reward=2.0,
+                risk_reward=float(risk_reward),
                 decimals=decimals,
             )
 
@@ -869,6 +1037,7 @@ class MarketDataService:
             quant_report=quant_report,
             backtest_report=backtest_report,
             decimals=decimals,
+            risk_reward=float(risk_reward),
         )
         sizing["source"] = candle_payload.get("source")
         sizing["has_volume"] = candle_payload.get("has_volume", False)

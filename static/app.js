@@ -649,6 +649,11 @@
       updateQuoteUI(quote);
       updateWatchlistCard(symbol, quote);
 
+      if (quote.market_closed) {
+        setStatus("connecting", "Market Closed");
+        return;
+      }
+
       const tsSec = Math.floor((quote.timestamp_ms || Date.now()) / 1000);
       applyLiveTickToSeries(quote.mid, tsSec, symbol);
 

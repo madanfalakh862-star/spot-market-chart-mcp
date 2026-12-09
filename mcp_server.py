@@ -151,21 +151,33 @@ async def calculate_position_size(
     account_balance: float = 10000.0,
     risk_pct: float = 1.0,
     timeframe: str = "H1",
+    risk_reward: float = 3.0,
+    lookback: int = 500,
 ) -> dict[str, Any]:
-    """Calculate institutional ATR-based stop loss, exact lot/unit sizing, R:R ratios, and Half-Kelly risk recommendation from recent walk-forward backtest edge.
+    """Calculate institutional ATR-based stop loss, exact lot/unit sizing, R:R ratios, and Half-Kelly risk recommendation from walk-forward backtest edge using matching risk_reward and lookback.
 
-    account_balance must be > 0 (USD). risk_pct must be between 0.01 and 25.0.
+    account_balance must be > 0 (USD). risk_pct: 0.01..25.0. risk_reward: 0.2..10.0 (default 3.0). lookback: 100..2000 (default 500).
     """
     if account_balance <= 0:
         raise ToolError("Invalid account_balance. Must be greater than 0.")
     if risk_pct <= 0 or risk_pct > 25.0:
         raise ToolError("Invalid risk_pct. Must be between 0.01 and 25.0.")
+    if risk_reward <= 0.2 or risk_reward > 10.0:
+        raise ToolError(
+            f"Invalid risk_reward '{risk_reward}'. Must be between 0.2 and 10.0."
+        )
+    if lookback < 100 or lookback > 2000:
+        raise ToolError(
+            f"Invalid lookback '{lookback}'. Lookback must be between 100 and 2000 candles."
+        )
     try:
         return await market_service.calculate_position_size(
             symbol=symbol,
             account_balance=account_balance,
             risk_pct=risk_pct,
             timeframe=timeframe,
+            risk_reward=risk_reward,
+            lookback=lookback,
         )
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
