@@ -151,8 +151,9 @@ async def api_quant_backtest(
     lookback: int = Query(default=500, ge=100, le=2000),
     risk_reward: float = Query(default=2.0, gt=0.2, le=10.0),
     use_anti_chase_filter: bool = Query(default=True),
+    strategy_mode: str = Query(default="minim_sl"),
 ) -> dict[str, Any]:
-    """Run no-lookahead walk-forward backtest of the 60-formula Quant Bot v3."""
+    """Run no-lookahead walk-forward backtest of Quant Bot v4 (NumPy + Minim-SL)."""
     try:
         return await market_service.backtest_quant_strategy(
             symbol=symbol,
@@ -160,6 +161,7 @@ async def api_quant_backtest(
             lookback=lookback,
             risk_reward=risk_reward,
             use_anti_chase_filter=use_anti_chase_filter,
+            strategy_mode=strategy_mode,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -176,8 +178,9 @@ async def api_quant_position_size(
     risk_reward: float = Query(default=3.0, gt=0.2, le=10.0),
     lookback: int = Query(default=500, ge=100, le=2000),
     use_anti_chase_filter: bool = Query(default=True),
+    strategy_mode: str = Query(default="minim_sl"),
 ) -> dict[str, Any]:
-    """Compute ATR & structural anti-sweep stop loss, lot/unit sizing, R:R ratios, and Half-Kelly risk sizing."""
+    """Compute institutional ATR & Minim-SL anti-sweep lot sizing, Monte Carlo probabilities, and empirical Half-Kelly."""
     try:
         return await market_service.calculate_position_size(
             symbol=symbol,
@@ -187,6 +190,7 @@ async def api_quant_position_size(
             risk_reward=risk_reward,
             lookback=lookback,
             use_anti_chase_filter=use_anti_chase_filter,
+            strategy_mode=strategy_mode,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

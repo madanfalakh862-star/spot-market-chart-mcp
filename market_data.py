@@ -953,6 +953,8 @@ class MarketDataService:
                     "confidence_pct": res["confidence_pct"],
                     "signal": res["signal"],
                     "raw_signal": res.get("raw_signal", res["signal"]),
+                    "binary_decision": res.get("binary_decision"),
+                    "heavy_math": res.get("heavy_math"),
                     "trade_gate": res.get("trade_gate"),
                     "candle_confirmation": res.get("candle_confirmation"),
                     "session_context": res.get("session_context"),
@@ -982,13 +984,14 @@ class MarketDataService:
         else:
             confluence = "MIXED / NEUTRAL CONFLUENCE"
 
-        # Higher-Timeframe (H4/D1/H1) Intraday Swing Gate
+        # Higher-Timeframe (H4/D1/H1) Intraday Swing Gate + v4 Binary Math Gate
         h1_tf = summary_by_tf.get("H1") or {}
         h4_tf = summary_by_tf.get("H4") or {}
         d1_tf = summary_by_tf.get("D1") or {}
         h1_gate = (h1_tf.get("trade_gate") or {}).get("status", "CLEAR")
         h4_gate = (h4_tf.get("trade_gate") or {}).get("status", "CLEAR")
         d1_gate = (d1_tf.get("trade_gate") or {}).get("status", "CLEAR")
+        h1_bin = h1_tf.get("binary_decision") or {}
         h4_conf = float(h4_tf.get("confidence_pct") or 0.0)
         d1_conf = float(d1_tf.get("confidence_pct") or 0.0)
         h1_score = float(h1_tf.get("composite_score") or 0.0)
@@ -997,42 +1000,49 @@ class MarketDataService:
         if "NO_TRADE_VOLATILITY_SHOCK" in (h1_gate, h4_gate, d1_gate):
             htf_gate = {
                 "status": "NO_TRADE_HTF_VOLATILITY_SHOCK",
+                "binary_decision": "HARD_NO_TRADE",
                 "allow_swing_trade": False,
                 "reason": "Volatility shock detected on H1/H4/D1 (post-news climax); stand aside.",
             }
         elif h4_tf and d1_tf and h4_conf < 25.0 and d1_conf < 25.0:
             htf_gate = {
                 "status": "NO_TRADE_HTF_NO_DIRECTION",
+                "binary_decision": "HARD_NO_TRADE",
                 "allow_swing_trade": False,
                 "reason": f"Both H4 ({h4_conf:.1f}%) and D1 ({d1_conf:.1f}%) confidence are below 25%; no valid swing direction.",
             }
         elif h4_tf and abs(h4_score) >= 15.0 and abs(h1_score) >= 15.0 and (h1_score * h4_score) < 0:
             htf_gate = {
                 "status": "WAIT_COUNTER_TREND_TO_H4",
+                "binary_decision": "HARD_NO_TRADE",
                 "allow_swing_trade": False,
                 "reason": f"H1 ({h1_score:+.1f}) opposes H4 ({h4_score:+.1f}); wait for H1 to realign with H4.",
+            }
+        elif h1_bin and not bool(h1_bin.get("allow_trade", False)):
+            blockers_txt = "; ".join(h1_bin.get("blockers") or ["Monte Carlo / Kalman Minim-SL gate blocked."])
+            htf_gate = {
+                "status": "HARD_NO_TRADE_HEAVY_MATH_BLOCK",
+                "binary_decision": "HARD_NO_TRADE",
+                "allow_swing_trade": False,
+                "reason": blockers_txt,
             }
         elif h1_gate == "WAIT_PULLBACK":
             htf_gate = {
                 "status": "WAIT_PULLBACK_SNIPER_ZONE",
+                "binary_decision": h1_bin.get("decision", "EXECUTE_LIMIT"),
                 "allow_swing_trade": True,
-                "reason": "HTF aligned, but H1 is extended; use H1 sniper_execution_plan limit pullback zone rather than market order.",
-            }
-        elif h1_gate == "NO_TRADE_LOW_CONVICTION":
-            htf_gate = {
-                "status": "NO_TRADE_LOW_CONVICTION",
-                "allow_swing_trade": False,
-                "reason": "H1 closed-candle conviction is too weak; wait for clean closed-candle break.",
+                "reason": "HTF + Heavy-Math Minim-SL gates passed; enter via H1 sniper_execution_plan limit pullback zone only.",
             }
         else:
             htf_gate = {
                 "status": "ALIGNED_SWING_READY",
+                "binary_decision": h1_bin.get("decision", "EXECUTE_LIMIT"),
                 "allow_swing_trade": True,
-                "reason": "H1 closed-candle signal aligns with higher timeframes; execute with structural anti-sweep SL.",
+                "reason": "H1 closed-candle + NumPy Heavy-Math (Kalman/GARCH/Monte Carlo) align with H4/D1; execute Minim-SL plan.",
             }
 
         return {
-            "engine_version": "quant_bot_v3_anti_trap",
+            "engine_version": "quant_bot_v4_numpy_minim_sl",
             "symbol": norm_symbol,
             "formula_count_per_timeframe": 60,
             "timeframes_analyzed": list(summary_by_tf.keys()),
@@ -1050,14 +1060,18 @@ class MarketDataService:
         lookback: int = 500,
         risk_reward: float = 2.0,
         use_anti_chase_filter: bool = True,
+        strategy_mode: str = "minim_sl",
     ) -> dict[str, Any]:
-        """Run no-lookahead walk-forward backtest of the 60-formula regime-adaptive v3 strategy."""
+        """Run no-lookahead walk-forward backtest of the Quant Bot v4 (NumPy + Minim-SL) engine."""
         norm_symbol = normalize_symbol(symbol)
         norm_tf = normalize_timeframe(timeframe)
         if lookback < 100 or lookback > 2000:
             raise ValueError("lookback must be between 100 and 2000 candles.")
         if risk_reward <= 0.2 or risk_reward > 10.0:
             raise ValueError("risk_reward must be between 0.2 and 10.0.")
+        mode = str(strategy_mode or "minim_sl").strip().lower()
+        if mode not in {"minim_sl", "classic_rr"}:
+            raise ValueError("strategy_mode must be 'minim_sl' or 'classic_rr'.")
 
         candle_payload = await self.get_candles(
             norm_symbol, timeframe=norm_tf, count=int(lookback)
@@ -1075,6 +1089,7 @@ class MarketDataService:
             risk_reward=float(risk_reward),
             decimals=decimals,
             use_anti_chase_filter=bool(use_anti_chase_filter),
+            strategy_mode=mode,
         )
         result["source"] = candle_payload.get("source")
         result["has_volume"] = candle_payload.get("has_volume", False)
@@ -1090,8 +1105,9 @@ class MarketDataService:
         risk_reward: float = 3.0,
         lookback: int = 500,
         use_anti_chase_filter: bool = True,
+        strategy_mode: str = "minim_sl",
     ) -> dict[str, Any]:
-        """Calculate institutional ATR & structural anti-sweep stop loss, lot sizing, R:R, and Half-Kelly."""
+        """Calculate institutional ATR & Minim-SL anti-sweep structural lot sizing, R:R, and empirical Half-Kelly."""
         norm_symbol = normalize_symbol(symbol)
         norm_tf = normalize_timeframe(timeframe)
         if account_balance <= 0:
@@ -1102,6 +1118,9 @@ class MarketDataService:
             raise ValueError("risk_reward must be between 0.2 and 10.0.")
         if lookback < 100 or lookback > 2000:
             raise ValueError("lookback must be between 100 and 2000 candles.")
+        mode = str(strategy_mode or "minim_sl").strip().lower()
+        if mode not in {"minim_sl", "classic_rr"}:
+            raise ValueError("strategy_mode must be 'minim_sl' or 'classic_rr'.")
 
         candle_payload = await self.get_candles(
             norm_symbol, timeframe=norm_tf, count=int(lookback)
@@ -1131,6 +1150,7 @@ class MarketDataService:
                 risk_reward=float(risk_reward),
                 decimals=decimals,
                 use_anti_chase_filter=bool(use_anti_chase_filter),
+                strategy_mode=mode,
             )
 
         sizing = compute_position_sizing(

@@ -547,13 +547,27 @@ def test_walk_forward_backtest_and_position_sizing() -> None:
     candles = _make_synthetic_candles(
         n=420, start_price=3600.0, trend_per_bar=0.45, amp=14.0, period=24.0
     )
-    bt = run_walk_forward_backtest("XAUUSD", "H1", candles, risk_reward=3.0, decimals=2)
+    bt = run_walk_forward_backtest(
+        "XAUUSD", "H1", candles, risk_reward=3.0, decimals=2, strategy_mode="classic_rr"
+    )
     assert bt["bars_total"] == 420
     assert bt["rules"]["execution"] == "no_lookahead_next_bar_open"
     assert bt["total_trades"] >= 1
     assert 0.0 <= bt["win_rate_pct"] <= 100.0
     assert bt["max_drawdown_pct"] >= 0.0
     assert len(bt["recent_trades"]) <= 5
+
+    # Minim-SL default backtest mode (Kalman + Limit Pullback + 2.0x ATR SL + TP1/BE+)
+    bt_min = run_walk_forward_backtest(
+        "XAUUSD", "H1", candles, risk_reward=2.0, decimals=2, strategy_mode="minim_sl"
+    )
+    assert bt_min["engine_version"] == "quant_bot_v4_numpy_minim_sl"
+    assert bt_min["strategy_mode"] == "minim_sl"
+    assert bt_min["rules"]["auto_break_even_after_tp1"] is True
+    assert bt_min["rules"]["stop_loss_atr_mult"] == 2.0
+    assert "full_sl_rate_pct" in bt_min
+    assert "partial_be_wins" in bt_min
+    assert "payoff_ratio" in bt_min
 
     q_rep = compute_quant_analysis("XAUUSD", "H1", candles[-300:], decimals=2)
     ps_xau = compute_position_sizing(
@@ -575,6 +589,8 @@ def test_walk_forward_backtest_and_position_sizing() -> None:
     assert ps_xau["kelly_sizing"]["backtest_expectancy_r"] == bt["expectancy_r"]
     assert ps_xau["kelly_sizing"]["backtest_profit_factor"] == bt["profit_factor"]
     assert "half_kelly_capped_pct" in ps_xau["kelly_sizing"]
+    assert ps_xau["structural_sizing"]["tp1_scale_out_lots_60pct"] > 0
+    assert ps_xau["structural_sizing"]["tp2_runner_lots_40pct"] > 0
 
     # Verify USDJPY JPY->USD quote conversion sizing
     jpy_candles = _make_synthetic_candles(
@@ -590,14 +606,14 @@ def test_walk_forward_backtest_and_position_sizing() -> None:
     assert ps_jpy["structural_sizing"]["structural_standard_lots"] > 0
 
 
-def test_v3_anti_chase_volatility_shock_and_sniper_plan() -> None:
+def test_v4_numpy_heavy_math_anti_chase_and_minim_sl() -> None:
     from quant_engine import (
         compute_position_sizing,
         compute_quant_analysis,
         run_walk_forward_backtest,
     )
 
-    # 1. Post-FOMC Volatility Shock (+$130 spike candle) -> must trigger NO_TRADE_VOLATILITY_SHOCK
+    # 1. Post-FOMC Volatility Shock (+$130 spike candle) -> must trigger NO_TRADE_VOLATILITY_SHOCK & HARD_NO_TRADE
     base_bars = _make_synthetic_candles(
         n=260, start_price=3700.0, trend_per_bar=0.15, amp=4.0, period=18.0
     )
@@ -611,15 +627,32 @@ def test_v3_anti_chase_volatility_shock_and_sniper_plan() -> None:
         "volume": 0.0,
     }
     shock_rep = compute_quant_analysis("XAUUSD", "H1", base_bars + [shock_bar], decimals=2)
-    assert shock_rep["engine_version"] == "quant_bot_v3_anti_trap"
+    assert shock_rep["engine_version"] == "quant_bot_v4_numpy_minim_sl"
     assert shock_rep["trade_gate"]["status"] == "NO_TRADE_VOLATILITY_SHOCK"
     assert shock_rep["trade_gate"]["allow_market_entry"] is False
     assert shock_rep["signal"] == "NO_TRADE (VOLATILITY_SHOCK)"
+    assert shock_rep["binary_decision"]["decision"] == "HARD_NO_TRADE"
+    assert shock_rep["binary_decision"]["allow_trade"] is False
     assert shock_rep["sniper_execution_plan"]["order_type"] == "NO_ORDER"
+
+    # Verify all 4 NumPy Heavy-Math modules & deterministic Monte Carlo reproducibility
+    hm = shock_rep["heavy_math"]
+    assert hm["kalman_filter"]["kalman_fair_value"] > 0
+    assert hm["garch_volatility"]["garch_regime"] in {"CALM", "NORMAL", "ELEVATED", "VOLATILITY_SHOCK"}
+    assert "ou_regime" in hm["ornstein_uhlenbeck"]
+    mc = hm["monte_carlo_first_passage"]
+    assert mc["n_paths"] == 3000
+    assert 0.0 <= mc["prob_hit_tp1_pct"] <= 100.0
+    assert 0.0 <= mc["prob_full_sl_pct"] <= 100.0
+
+    # Identical call must produce identical deterministic Monte Carlo probabilities
+    shock_rep_2 = compute_quant_analysis("XAUUSD", "H1", base_bars + [shock_bar], decimals=2)
+    assert shock_rep_2["heavy_math"]["monte_carlo_first_passage"] == mc
 
     ps_shock = compute_position_sizing(
         "XAUUSD", account_balance=10000.0, risk_pct=1.0, quant_report=shock_rep, decimals=2
     )
+    assert ps_shock["binary_decision"] == "HARD_NO_TRADE"
     assert ps_shock["trade_gate_status"] == "NO_TRADE_VOLATILITY_SHOCK"
     assert ps_shock["allow_market_entry"] is False
     assert ps_shock["kelly_sizing"]["recommended_risk_pct"] == 0.0
@@ -649,10 +682,11 @@ def test_v3_anti_chase_volatility_shock_and_sniper_plan() -> None:
     assert ext_rep["trade_gate"]["allow_market_entry"] is False
     assert ext_rep["signal"] == "WAIT_PULLBACK (BULLISH)"
     sniper = ext_rep["sniper_execution_plan"]
-    assert sniper["order_type"] == "LIMIT_PULLBACK"
     assert sniper["preferred_limit_entry"] <= ext_rep["closed_bar_close"]
     assert sniper["structural_stop_loss"] < sniper["preferred_limit_entry"]
-    assert sniper["take_profit_3r"] > sniper["preferred_limit_entry"]
+    assert sniper["tp1_safe_1_1r"] > sniper["preferred_limit_entry"]
+    assert sniper["break_even_stop_after_tp1"] > sniper["preferred_limit_entry"]
+    assert sniper["take_profit_2r"] > sniper["tp1_safe_1_1r"]
 
     # 3. Strict closed-candle exclusion & forming-bar divergence detection
     now_bucket = (int(time.time()) // 3600) * 3600
@@ -700,15 +734,16 @@ def test_v3_anti_chase_volatility_shock_and_sniper_plan() -> None:
         "ROLLOVER_TRANSITION",
     }
 
-    # 4. Walk-forward backtest exposes v3 filter stats, max_consecutive_losses, and sample warning
-    bt_v3 = run_walk_forward_backtest(
+    # 4. Walk-forward backtest exposes v4 filter stats, max_consecutive_losses, and Minim-SL metrics
+    bt_v4 = run_walk_forward_backtest(
         "XAUUSD", "H1", base_bars + [shock_bar], risk_reward=3.0, decimals=2, use_anti_chase_filter=True
     )
-    assert bt_v3["engine_version"] == "quant_bot_v3_anti_trap"
-    assert bt_v3["rules"]["use_anti_chase_filter"] is True
-    assert "blocked_volatility_shock" in bt_v3["filter_stats"]
-    assert "blocked_anti_chase" in bt_v3["filter_stats"]
-    assert "max_consecutive_losses" in bt_v3
+    assert bt_v4["engine_version"] == "quant_bot_v4_numpy_minim_sl"
+    assert bt_v4["rules"]["use_anti_chase_filter"] is True
+    assert "blocked_volatility_shock" in bt_v4["filter_stats"]
+    assert "blocked_anti_chase" in bt_v4["filter_stats"]
+    assert "blocked_kalman_alignment" in bt_v4["filter_stats"]
+    assert "max_consecutive_losses" in bt_v4
 
 
 def test_cross_market_correlation_and_usd_divergence() -> None:
@@ -727,10 +762,15 @@ def test_cross_market_correlation_and_usd_divergence() -> None:
         {"XAUUSD": xau, "EURUSD": eur, "GBPUSD": gbp, "USDJPY": jpy, "BTCUSD": btc},
         timeframe="H1",
     )
+    assert res["engine_version"] == "quant_bot_v4_numpy_minim_sl"
     assert len(res["symbols_included"]) == 5
     assert res["matrix"]["EURUSD"]["GBPUSD"] > 0.9
     assert res["matrix"]["EURUSD"]["USDJPY"] < -0.9
     assert res["matrix"]["XAUUSD"]["XAUUSD"] == 1.0
+    assert res["pca_factors"]["available"] is True
+    assert res["pca_factors"]["pc1_variance_explained_pct"] > 0.0
+    assert len(res["pca_factors"]["eigenvalues"]) == 5
+    assert res["pca_factors"]["gold_factor_attribution"] is not None
     assert res["usd_divergence_proxy"]["usd_strength_proxy_pct"] > 0.0
     assert res["usd_divergence_proxy"]["gold_vs_usd_divergence_pct"] > 0.35
     assert "BULLISH GOLD DIVERGENCE" in res["usd_divergence_proxy"]["divergence_signal"]
@@ -1041,7 +1081,15 @@ async def test_fastmcp_streamable_http_end_to_end() -> None:
             assert len(quant_data["formulas"]) == 60
             assert 0.0 <= quant_data["confidence_pct"] <= 100.0
             assert quant_data["regime_mode"] in {"TRENDING", "MEAN_REVERTING", "BALANCED"}
-            assert quant_data["engine_version"] == "quant_bot_v3_anti_trap"
+            assert quant_data["engine_version"] == "quant_bot_v4_numpy_minim_sl"
+            assert "binary_decision" in quant_data
+            assert quant_data["binary_decision"]["decision"] in {
+                "EXECUTE_LONG_LIMIT",
+                "EXECUTE_SHORT_LIMIT",
+                "HARD_NO_TRADE",
+            }
+            assert "heavy_math" in quant_data
+            assert quant_data["heavy_math"]["monte_carlo_first_passage"]["n_paths"] == 3000
             assert "trade_gate" in quant_data
             assert "candle_confirmation" in quant_data
             assert quant_data["candle_confirmation"]["evaluation_mode"] == "STRICT_CLOSED_CANDLE"
@@ -1051,32 +1099,35 @@ async def test_fastmcp_streamable_http_end_to_end() -> None:
             assert quant_data["has_volume"] is True
             assert quant_data["volume_type"] == "real"
 
-            # MCP tool: get_multi_timeframe_analysis (v3 htf_swing_gate)
+            # MCP tool: get_multi_timeframe_analysis (v4 htf_swing_gate)
             mtf_res = await mcp_client.call_tool(
                 "get_multi_timeframe_analysis", {"symbol": "BTCUSD"}
             )
             mtf_data = json.loads(mtf_res.content[0].text)
-            assert mtf_data["engine_version"] == "quant_bot_v3_anti_trap"
+            assert mtf_data["engine_version"] == "quant_bot_v4_numpy_minim_sl"
             assert "htf_swing_gate" in mtf_data
             assert "allow_swing_trade" in mtf_data["htf_swing_gate"]
+            assert "binary_decision" in mtf_data["htf_swing_gate"]
 
-            # New MCP tool: backtest_quant_strategy (v3 anti-chase filter)
+            # New MCP tool: backtest_quant_strategy (v4 Minim-SL default)
             bt_res = await mcp_client.call_tool(
                 "backtest_quant_strategy",
                 {"symbol": "BTCUSD", "timeframe": "H1", "lookback": 350, "risk_reward": 3.0},
             )
             bt_data = json.loads(bt_res.content[0].text)
             assert bt_data["symbol"] == "BTCUSD"
-            assert bt_data["engine_version"] == "quant_bot_v3_anti_trap"
+            assert bt_data["engine_version"] == "quant_bot_v4_numpy_minim_sl"
+            assert bt_data["strategy_mode"] == "minim_sl"
             assert bt_data["rules"]["use_anti_chase_filter"] is True
             assert "filter_stats" in bt_data
             assert "max_consecutive_losses" in bt_data
+            assert "full_sl_rate_pct" in bt_data
             assert "win_rate_pct" in bt_data
             assert "profit_factor" in bt_data
             assert "expectancy_r" in bt_data
             assert "sharpe_ratio" in bt_data
 
-            # New MCP tool: calculate_position_size (default risk_reward=3.0 matches backtest above)
+            # New MCP tool: calculate_position_size (matches Minim-SL backtest above)
             ps_res = await mcp_client.call_tool(
                 "calculate_position_size",
                 {
@@ -1089,27 +1140,32 @@ async def test_fastmcp_streamable_http_end_to_end() -> None:
             )
             ps_data = json.loads(ps_res.content[0].text)
             assert ps_data["symbol"] == "BTCUSD"
-            assert ps_data["engine_version"] == "quant_bot_v3_anti_trap"
+            assert ps_data["engine_version"] == "quant_bot_v4_numpy_minim_sl"
+            assert "binary_decision" in ps_data
             assert "trade_gate_status" in ps_data
             assert "structural_sizing" in ps_data
             assert ps_data["structural_sizing"]["structural_standard_lots"] > 0
+            assert ps_data["structural_sizing"]["tp1_scale_out_lots_60pct"] > 0
             assert ps_data["risk_amount_usd"] == 100.0
             assert ps_data["position_units"] > 0
             assert ps_data["rr_ratio_target"] == 3.0
             assert "take_profit_target" in ps_data
             assert "kelly_sizing" in ps_data
+            assert ps_data["kelly_sizing"]["strategy_mode"] == "minim_sl"
             assert ps_data["kelly_sizing"]["risk_reward"] == 3.0
             assert ps_data["kelly_sizing"]["backtest_trades"] == bt_data["total_trades"]
             assert ps_data["kelly_sizing"]["backtest_expectancy_r"] == bt_data["expectancy_r"]
             assert ps_data["kelly_sizing"]["backtest_profit_factor"] == bt_data["profit_factor"]
 
-            # New MCP tool: get_correlation_matrix
+            # New MCP tool: get_correlation_matrix (with v4 PCA factors)
             corr_res = await mcp_client.call_tool(
                 "get_correlation_matrix",
                 {"timeframe": "H1", "count": 80},
             )
             corr_data = json.loads(corr_res.content[0].text)
+            assert corr_data["engine_version"] == "quant_bot_v4_numpy_minim_sl"
             assert "matrix" in corr_data
+            assert "pca_factors" in corr_data
             assert "BTCUSD" in corr_data["symbols_included"]
             assert "usd_divergence_proxy" in corr_data
 
@@ -1161,6 +1217,18 @@ async def test_fastmcp_streamable_http_end_to_end() -> None:
                 raise_on_error=False,
             )
             assert bad_ps_rr.is_error is True
+
+            bad_mode = await mcp_client.call_tool(
+                "backtest_quant_strategy",
+                {
+                    "symbol": "BTCUSD",
+                    "timeframe": "H1",
+                    "lookback": 300,
+                    "strategy_mode": "invalid_mode",
+                },
+                raise_on_error=False,
+            )
+            assert bad_mode.is_error is True
 
             bad_bt = await mcp_client.call_tool(
                 "backtest_quant_strategy",
