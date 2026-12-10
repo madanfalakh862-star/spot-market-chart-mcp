@@ -307,6 +307,283 @@ def compute_ornstein_uhlenbeck(
     }
 
 
+def _simulate_garch_mc_paths(
+    symbol: str,
+    last_bar_time: int,
+    opens: np.ndarray,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    bias: str,
+    entry_price: float,
+    garch_info: dict[str, Any],
+    kalman_info: dict[str, Any],
+    ou_info: dict[str, Any],
+    n_paths: int = 3000,
+    horizon_bars: int = 36,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Generate deterministic vectorized GARCH(1,1) + Fat-Tail Bootstrap + Kalman/OU OHLC paths.
+
+    Returns `(path_highs, path_lows, path_closes, sigma_1bar_raw)`.
+    """
+    log_rets = np.diff(np.log(np.maximum(closes, 1e-9)))
+    tail_n = min(len(log_rets), 180)
+    recent_rets = log_rets[-tail_n:] if tail_n >= 10 else np.array([0.001, -0.001])
+    emp_std = max(float(np.std(recent_rets, ddof=1)), 1e-6)
+    std_resids = (recent_rets - float(np.mean(recent_rets))) / emp_std
+
+    w_n = min(len(closes), 180)
+    o_sub = opens[-w_n:]
+    h_sub = highs[-w_n:]
+    l_sub = lows[-w_n:]
+    c_sub = closes[-w_n:]
+    bar_top = np.maximum(o_sub, c_sub)
+    bar_bot = np.minimum(o_sub, c_sub)
+    up_wicks = np.maximum((h_sub - bar_top) / np.maximum(c_sub, 1e-9), 0.0)
+    dn_wicks = np.maximum((bar_bot - l_sub) / np.maximum(c_sub, 1e-9), 0.0)
+
+    sig1 = float(garch_info.get("sigma_1bar_raw") or emp_std)
+    sig_lr = float(garch_info.get("long_run_sigma_raw") or emp_std)
+    persistence = float(garch_info.get("persistence") or 0.94)
+    h1_var = sig1 * sig1
+    lr_var = sig_lr * sig_lr
+    k_idx = np.arange(horizon_bars, dtype=np.float64)
+    step_sigmas = np.sqrt(np.maximum(lr_var + (persistence ** k_idx) * (h1_var - lr_var), 1e-12))
+
+    k_vel = float(kalman_info.get("kalman_velocity") or 0.0)
+    raw_drift = (k_vel / max(entry_price, 1e-9)) * 0.45
+    raw_drift = max(-0.35 * sig1, min(0.35 * sig1, raw_drift))
+    drift_curve = raw_drift * (0.85 ** k_idx)
+
+    ou_hl = ou_info.get("half_life_bars")
+    ou_eq = float(ou_info.get("equilibrium_price") or entry_price)
+    ou_pull = 0.0
+    if ou_hl is not None and float(ou_hl) > 1.0 and float(ou_hl) <= 40.0 and ou_eq > 0 and entry_price > 0:
+        theta_eff = min(0.15, math.log(2.0) / float(ou_hl))
+        ou_pull = theta_eff * math.log(ou_eq / entry_price)
+        ou_pull = max(-0.30 * sig1, min(0.30 * sig1, ou_pull))
+    total_drift = drift_curve + ou_pull * (0.90 ** k_idx)
+
+    seed_bytes = hashlib.sha256(f"{symbol}:{last_bar_time}:{bias}:{entry_price:.4f}".encode()).digest()
+    seed_int = int.from_bytes(seed_bytes[:8], "little") % (2**32 - 1)
+    rng = np.random.default_rng(seed_int)
+
+    idx_r = rng.integers(0, len(std_resids), size=(n_paths, horizon_bars))
+    idx_w = rng.integers(0, len(up_wicks), size=(n_paths, horizon_bars))
+    vol_scale = step_sigmas / max(emp_std, 1e-6)
+
+    step_rets = std_resids[idx_r] * step_sigmas[None, :] + total_drift[None, :]
+    cum_log = np.cumsum(step_rets, axis=1)
+    path_closes = entry_price * np.exp(cum_log)
+
+    path_opens = np.empty_like(path_closes)
+    path_opens[:, 0] = entry_price
+    path_opens[:, 1:] = path_closes[:, :-1]
+
+    scaled_up = up_wicks[idx_w] * np.minimum(vol_scale[None, :], 2.2)
+    scaled_dn = dn_wicks[idx_w] * np.minimum(vol_scale[None, :], 2.2)
+    path_highs = np.maximum(path_opens, path_closes) * (1.0 + scaled_up)
+    path_lows = np.minimum(path_opens, path_closes) * (1.0 - scaled_dn)
+    return path_highs, path_lows, path_closes, sig1
+
+
+def compute_math_tp_targets(
+    symbol: str,
+    last_bar_time: int,
+    opens: np.ndarray,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    bias: str,
+    entry_price: float,
+    stop_loss: float,
+    atr_safe: float,
+    market_structure: dict[str, Any],
+    garch_info: dict[str, Any],
+    kalman_info: dict[str, Any],
+    ou_info: dict[str, Any],
+    price_dec: int = 2,
+    n_paths: int = 3000,
+    horizon_bars: int = 36,
+) -> dict[str, Any]:
+    """Derive TP1 (Math Safe), TP2 (Math Structural Core), and TP Max (Math Ceiling) purely from
+    Monte Carlo first-passage MFE quantiles + GARCH(1,1) volatility cones + OU equilibrium + S/R structure.
+    No hardcoded fixed 1:2 / 1:3 R:R ratios.
+    """
+    is_long = bias == "LONG"
+    sl_dist = abs(entry_price - stop_loss)
+    if sl_dist <= 1e-9 or entry_price <= 0 or atr_safe <= 0:
+        fallback_tp1 = entry_price + (sl_dist if is_long else -sl_dist)
+        fallback_tp2 = entry_price + (2.0 * sl_dist if is_long else -2.0 * sl_dist)
+        fallback_max = entry_price + (3.0 * sl_dist if is_long else -3.0 * sl_dist)
+        return {
+            "tp1_price": _safe_round(fallback_tp1, price_dec),
+            "tp2_price": _safe_round(fallback_tp2, price_dec),
+            "tp_max_price": _safe_round(fallback_max, price_dec),
+            "tp1_r_multiple": 1.0,
+            "tp2_r_multiple": 2.0,
+            "tp_max_r_multiple": 3.0,
+            "tp1_math_source": "FALLBACK_ATR",
+            "tp2_math_source": "FALLBACK_ATR",
+            "tp_max_math_source": "FALLBACK_ATR",
+            "mfe_median_atr": 0.0,
+            "mfe_p80_atr": 0.0,
+            "_sim_cache": None,
+        }
+
+    path_highs, path_lows, path_closes, sig1 = _simulate_garch_mc_paths(
+        symbol=symbol,
+        last_bar_time=last_bar_time,
+        opens=opens,
+        highs=highs,
+        lows=lows,
+        closes=closes,
+        bias=bias,
+        entry_price=entry_price,
+        garch_info=garch_info,
+        kalman_info=kalman_info,
+        ou_info=ou_info,
+        n_paths=n_paths,
+        horizon_bars=horizon_bars,
+    )
+
+    inf_step = horizon_bars + 1
+    hit_sl_mat = path_lows <= stop_loss if is_long else path_highs >= stop_loss
+    has_sl = np.any(hit_sl_mat, axis=1)
+    t_sl = np.where(has_sl, np.argmax(hit_sl_mat, axis=1), inf_step)
+
+    steps_grid = np.arange(horizon_bars)[None, :]
+    before_sl = steps_grid < t_sl[:, None]
+    if is_long:
+        fav_steps = np.where(before_sl, np.maximum(path_highs - entry_price, 0.0), 0.0)
+    else:
+        fav_steps = np.where(before_sl, np.maximum(entry_price - path_lows, 0.0), 0.0)
+    fav_before_sl = np.max(fav_steps, axis=1)
+
+    # First-passage MFE quantiles across ALL paths before SL:
+    # Q38 => ~62% of paths reach before SL (Safe TP1)
+    # Q58 => ~42% of paths reach before SL (Core TP2)
+    # Q80 => ~20% statistical upper envelope (TP Max)
+    mc_tp1_dist = float(np.quantile(fav_before_sl, 0.38))
+    mc_tp2_dist = float(np.quantile(fav_before_sl, 0.58))
+    mc_tpmax_dist = float(np.quantile(fav_before_sl, 0.80))
+    mfe_median = float(np.median(fav_before_sl))
+
+    # GARCH(1,1) multi-bar volatility cones
+    garch_4b = entry_price * sig1 * math.sqrt(4.0) * 1.15
+    garch_12b = entry_price * sig1 * math.sqrt(12.0) * 1.15
+    garch_24b = entry_price * sig1 * math.sqrt(24.0) * 1.25
+
+    base_tp1 = 0.65 * mc_tp1_dist + 0.35 * garch_4b if mc_tp1_dist > 0 else garch_4b
+    base_tp2 = 0.65 * mc_tp2_dist + 0.35 * garch_12b if mc_tp2_dist > 0 else garch_12b
+    base_tpmax = 0.65 * mc_tpmax_dist + 0.35 * garch_24b if mc_tpmax_dist > 0 else garch_24b
+
+    # Collect structural opposing barriers (nearest S/R, swings, opposing FVG)
+    opposing_levels: list[float] = []
+    if is_long:
+        nr = market_structure.get("nearest_resistance")
+        if nr is not None and float(nr) > entry_price:
+            opposing_levels.append(float(nr))
+        for s in market_structure.get("recent_swing_highs") or []:
+            p = float(s["price"])
+            if p > entry_price:
+                opposing_levels.append(p)
+        bfvg = market_structure.get("nearest_bearish_fvg")
+        if isinstance(bfvg, dict) and float(bfvg["low"]) > entry_price:
+            opposing_levels.append(float(bfvg["low"]))
+        opposing_dists = sorted({lvl - entry_price for lvl in opposing_levels if lvl > entry_price})
+    else:
+        ns = market_structure.get("nearest_support")
+        if ns is not None and float(ns) < entry_price:
+            opposing_levels.append(float(ns))
+        for s in market_structure.get("recent_swing_lows") or []:
+            p = float(s["price"])
+            if p < entry_price:
+                opposing_levels.append(p)
+        bfvg = market_structure.get("nearest_bullish_fvg")
+        if isinstance(bfvg, dict) and float(bfvg["high"]) < entry_price:
+            opposing_levels.append(float(bfvg["high"]))
+        opposing_dists = sorted({entry_price - lvl for lvl in opposing_levels if lvl < entry_price})
+
+    # --- TP1 (Math Safe): Monte Carlo P62 + GARCH + OU magnet + front-run nearest S/R ---
+    tp1_floor = max(0.75 * sl_dist, 1.20 * atr_safe)
+    tp1_ceil = max(1.85 * sl_dist, 4.50 * atr_safe)
+    tp1_dist = max(tp1_floor, min(tp1_ceil, base_tp1))
+    tp1_source = "MC_P62_GARCH_CONE"
+
+    ou_regime = str(ou_info.get("ou_regime") or "")
+    ou_eq = ou_info.get("equilibrium_price")
+    if ou_regime in {"FAST_MEAN_REVERSION", "MODERATE_MEAN_REVERSION"} and ou_eq is not None:
+        ou_dist = (float(ou_eq) - entry_price) if is_long else (entry_price - float(ou_eq))
+        if tp1_floor <= ou_dist <= tp1_ceil:
+            tp1_dist = 0.55 * tp1_dist + 0.45 * ou_dist
+            tp1_source = "MC_P62_OU_EQUILIBRIUM"
+
+    # Front-run an immediate opposing S/R barrier so TP1 fills cleanly before rejection
+    for d in opposing_dists:
+        front_run = d - 0.15 * atr_safe
+        if tp1_floor <= front_run <= tp1_dist + 0.30 * atr_safe:
+            tp1_dist = front_run
+            tp1_source = "MC_P62_SR_FRONT_RUN"
+            break
+
+    # --- TP2 (Math Structural Core): Monte Carlo Median + Major S/R Liquidity ---
+    tp2_floor = tp1_dist + max(0.55 * atr_safe, 0.45 * sl_dist)
+    tp2_ceil = max(3.60 * sl_dist, 9.50 * atr_safe)
+    tp2_dist = max(tp2_floor, min(tp2_ceil, base_tp2))
+    tp2_source = "MC_MEDIAN_GARCH_CONE"
+
+    structural_tp2_candidates = [
+        d - 0.10 * atr_safe
+        for d in opposing_dists
+        if tp2_floor <= (d - 0.10 * atr_safe) <= tp2_ceil
+        and abs((d - 0.10 * atr_safe) - tp2_dist) <= 0.35 * max(tp2_dist, atr_safe)
+    ]
+    if structural_tp2_candidates:
+        tp2_dist = min(structural_tp2_candidates, key=lambda x: abs(x - base_tp2))
+        tp2_source = "MC_MEDIAN_STRUCTURAL_SR"
+
+    # --- TP Max (Math Statistical Ceiling): Monte Carlo P80 + GARCH 24-bar Cone + Outer Swing ---
+    tpmax_floor = tp2_dist + max(0.75 * atr_safe, 0.60 * sl_dist)
+    tpmax_ceil = max(5.50 * sl_dist, 15.0 * atr_safe)
+    tpmax_dist = max(tpmax_floor, min(tpmax_ceil, base_tpmax))
+    tpmax_source = "MC_P80_GARCH_VOL_CONE"
+
+    outer_candidates = [
+        d - 0.10 * atr_safe
+        for d in opposing_dists
+        if tpmax_floor <= (d - 0.10 * atr_safe) <= tpmax_ceil
+        and abs((d - 0.10 * atr_safe) - tpmax_dist) <= 0.35 * max(tpmax_dist, atr_safe)
+    ]
+    if outer_candidates:
+        tpmax_dist = min(outer_candidates, key=lambda x: abs(x - base_tpmax))
+        tpmax_source = "MC_P80_OUTER_SWING_CONE"
+
+    if is_long:
+        tp1_price = entry_price + tp1_dist
+        tp2_price = entry_price + tp2_dist
+        tpmax_price = entry_price + tpmax_dist
+    else:
+        tp1_price = max(entry_price * 0.05, entry_price - tp1_dist)
+        tp2_price = max(entry_price * 0.03, entry_price - tp2_dist)
+        tpmax_price = max(entry_price * 0.01, entry_price - tpmax_dist)
+
+    return {
+        "tp1_price": _safe_round(tp1_price, price_dec),
+        "tp2_price": _safe_round(tp2_price, price_dec),
+        "tp_max_price": _safe_round(tpmax_price, price_dec),
+        "tp1_r_multiple": _safe_round(abs(tp1_price - entry_price) / sl_dist, 2),
+        "tp2_r_multiple": _safe_round(abs(tp2_price - entry_price) / sl_dist, 2),
+        "tp_max_r_multiple": _safe_round(abs(tpmax_price - entry_price) / sl_dist, 2),
+        "tp1_math_source": tp1_source,
+        "tp2_math_source": tp2_source,
+        "tp_max_math_source": tpmax_source,
+        "mfe_median_atr": _safe_round(mfe_median / atr_safe, 2),
+        "mfe_p80_atr": _safe_round(mc_tpmax_dist / atr_safe, 2),
+        "_sim_cache": (path_highs, path_lows, path_closes),
+    }
+
+
 def compute_monte_carlo_first_passage(
     symbol: str,
     last_bar_time: int,
@@ -326,13 +603,15 @@ def compute_monte_carlo_first_passage(
     horizon_bars: int = 36,
     tp1_weight: float = 0.60,
     be_buffer_r: float = 0.05,
+    tp_max_price: float | None = None,
+    precomputed_paths: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> dict[str, Any]:
     """Vectorized 3,000-path Fat-Tail Bootstrap + GARCH Monte Carlo First-Passage Probability Engine.
 
     Simulates realistic intrabar wick excursions (empirical high/low ratios) and evaluates
     exact Minim-SL execution:
       - Hit TP1 first: bank `tp1_weight` (60%) at TP1 and move SL to Break-Even (`+be_buffer_r`).
-      - Runner hits TP2: bank remaining `1 - tp1_weight` (40%) at TP2.
+      - Runner hits TP2 / TP Max: bank remaining `1 - tp1_weight` (40%).
       - Runner hits BE: exit remaining 40% at `+be_buffer_r` (overall trade is a WIN, 0% full SL).
       - Hit SL before TP1: full `-1.0R` stop loss.
     """
@@ -340,12 +619,14 @@ def compute_monte_carlo_first_passage(
     sl_dist = abs(entry_price - stop_loss)
     tp1_dist = abs(tp1_price - entry_price)
     tp2_dist = abs(tp2_price - entry_price)
+    tpmax_dist = abs(tp_max_price - entry_price) if tp_max_price is not None else tp2_dist * 1.5
     if sl_dist <= 1e-9 or entry_price <= 0:
         return {
             "n_paths": n_paths,
             "horizon_bars": horizon_bars,
             "prob_hit_tp1_pct": 0.0,
             "prob_hit_tp2_pct": 0.0,
+            "prob_hit_tp_max_pct": 0.0,
             "prob_full_sl_pct": 100.0,
             "prob_timeout_pct": 0.0,
             "expected_value_r": -1.0,
@@ -353,91 +634,51 @@ def compute_monte_carlo_first_passage(
             "prob_3_consec_sl_pct": 100.0,
             "tp1_r_multiple": 0.0,
             "tp2_r_multiple": 0.0,
+            "tp_max_r_multiple": 0.0,
         }
 
     tp1_r = tp1_dist / sl_dist
     tp2_r = tp2_dist / sl_dist
+    tpmax_r = tpmax_dist / sl_dist
 
-    # Empirical standardized returns & intrabar wick ratios (fat tails preserved via bootstrap)
-    log_rets = np.diff(np.log(np.maximum(closes, 1e-9)))
-    tail_n = min(len(log_rets), 180)
-    recent_rets = log_rets[-tail_n:] if tail_n >= 10 else np.array([0.001, -0.001])
-    emp_std = max(float(np.std(recent_rets, ddof=1)), 1e-6)
-    std_resids = (recent_rets - float(np.mean(recent_rets))) / emp_std
+    if precomputed_paths is not None:
+        path_highs, path_lows, path_closes = precomputed_paths
+        n_paths = int(path_closes.shape[0])
+        horizon_bars = int(path_closes.shape[1])
+    else:
+        path_highs, path_lows, path_closes, _ = _simulate_garch_mc_paths(
+            symbol=symbol,
+            last_bar_time=last_bar_time,
+            opens=opens,
+            highs=highs,
+            lows=lows,
+            closes=closes,
+            bias=bias,
+            entry_price=entry_price,
+            garch_info=garch_info,
+            kalman_info=kalman_info,
+            ou_info=ou_info,
+            n_paths=n_paths,
+            horizon_bars=horizon_bars,
+        )
 
-    # Empirical upside/downside intrabar wick overshoot relative to bar open/close
-    w_n = min(len(closes), 180)
-    o_sub = opens[-w_n:]
-    h_sub = highs[-w_n:]
-    l_sub = lows[-w_n:]
-    c_sub = closes[-w_n:]
-    bar_top = np.maximum(o_sub, c_sub)
-    bar_bot = np.minimum(o_sub, c_sub)
-    up_wicks = np.maximum((h_sub - bar_top) / np.maximum(c_sub, 1e-9), 0.0)
-    dn_wicks = np.maximum((bar_bot - l_sub) / np.maximum(c_sub, 1e-9), 0.0)
-
-    # GARCH(1,1) decaying conditional volatility curve across horizon_bars
-    sig1 = float(garch_info.get("sigma_1bar_raw") or emp_std)
-    sig_lr = float(garch_info.get("long_run_sigma_raw") or emp_std)
-    persistence = float(garch_info.get("persistence") or 0.94)
-    h1_var = sig1 * sig1
-    lr_var = sig_lr * sig_lr
-    k_idx = np.arange(horizon_bars, dtype=np.float64)
-    step_sigmas = np.sqrt(np.maximum(lr_var + (persistence ** k_idx) * (h1_var - lr_var), 1e-12))
-
-    # Conservative Kalman velocity drift damped exponentially + OU mean-reversion pull
-    k_vel = float(kalman_info.get("kalman_velocity") or 0.0)
-    raw_drift = (k_vel / entry_price) * 0.45  # conservative shrink so drift never exaggerates edge
-    # Cap per-bar drift at 0.35 * sigma_1 so volatility always dominates realistically
-    raw_drift = max(-0.35 * sig1, min(0.35 * sig1, raw_drift))
-    drift_curve = raw_drift * (0.85 ** k_idx)
-
-    # OU mean-reversion adjustment if fast/moderate mean-reversion is active
-    ou_hl = ou_info.get("half_life_bars")
-    ou_eq = float(ou_info.get("equilibrium_price") or entry_price)
-    ou_pull = 0.0
-    if ou_hl is not None and float(ou_hl) > 1.0 and float(ou_hl) <= 40.0 and ou_eq > 0:
-        theta_eff = min(0.15, math.log(2.0) / float(ou_hl))
-        ou_pull = theta_eff * math.log(ou_eq / entry_price)
-        ou_pull = max(-0.30 * sig1, min(0.30 * sig1, ou_pull))
-    total_drift = drift_curve + ou_pull * (0.90 ** k_idx)
-
-    # Deterministic per-closed-bar RNG seed (100% reproducible for identical candles)
-    seed_bytes = hashlib.sha256(f"{symbol}:{last_bar_time}:{bias}:{entry_price:.4f}".encode()).digest()
-    seed_int = int.from_bytes(seed_bytes[:8], "little") % (2**32 - 1)
-    rng = np.random.default_rng(seed_int)
-
-    # Sample fat-tail returns & intrabar wicks: shape (n_paths, horizon_bars)
-    idx_r = rng.integers(0, len(std_resids), size=(n_paths, horizon_bars))
-    idx_w = rng.integers(0, len(up_wicks), size=(n_paths, horizon_bars))
-    vol_scale = step_sigmas / max(emp_std, 1e-6)
-
-    step_rets = std_resids[idx_r] * step_sigmas[None, :] + total_drift[None, :]
-    cum_log = np.cumsum(step_rets, axis=1)
-    path_closes = entry_price * np.exp(cum_log)
-
-    # Construct path_opens, path_highs, path_lows including realistic GARCH-scaled wicks
-    path_opens = np.empty_like(path_closes)
-    path_opens[:, 0] = entry_price
-    path_opens[:, 1:] = path_closes[:, :-1]
-
-    scaled_up = up_wicks[idx_w] * np.minimum(vol_scale[None, :], 2.2)
-    scaled_dn = dn_wicks[idx_w] * np.minimum(vol_scale[None, :], 2.2)
-    path_highs = np.maximum(path_opens, path_closes) * (1.0 + scaled_up)
-    path_lows = np.minimum(path_opens, path_closes) * (1.0 - scaled_dn)
-
-    # Vectorized First-Passage evaluation with TP1 (60% scale-out + BE stop) & TP2 (40% runner)
+    # Vectorized First-Passage evaluation with TP1 (60% scale-out + BE stop) & TP2 / TP Max runner
     be_price = entry_price + (be_buffer_r * sl_dist if is_long else -be_buffer_r * sl_dist)
+    eff_tpmax = tp_max_price if tp_max_price is not None else (
+        entry_price + tpmax_dist if is_long else entry_price - tpmax_dist
+    )
 
     if is_long:
         hit_sl_mat = path_lows <= stop_loss
         hit_tp1_mat = path_highs >= tp1_price
         hit_tp2_mat = path_highs >= tp2_price
+        hit_tpmax_mat = path_highs >= eff_tpmax
         hit_be_mat = path_lows <= be_price
     else:
         hit_sl_mat = path_highs >= stop_loss
         hit_tp1_mat = path_lows <= tp1_price
         hit_tp2_mat = path_lows <= tp2_price
+        hit_tpmax_mat = path_lows <= eff_tpmax
         hit_be_mat = path_highs >= be_price
 
     inf_step = horizon_bars + 1
@@ -455,13 +696,15 @@ def compute_monte_carlo_first_passage(
     tp1_first_mask = (t_tp1 < t_sl) & (t_tp1 < inf_step)
     timeout_mask = (~full_sl_mask) & (~tp1_first_mask)
 
-    # For paths that hit TP1 first, check runner (TP2 vs Break-Even) on bars strictly after t_tp1
+    # For paths that hit TP1 first, check runner (TP2 / TP Max vs Break-Even) strictly after t_tp1
     steps_grid = np.arange(horizon_bars)[None, :]
     after_tp1 = steps_grid > t_tp1[:, None]
     t_tp2_after = _first_true_idx(hit_tp2_mat & after_tp1)
+    t_tpmax_after = _first_true_idx(hit_tpmax_mat & after_tp1)
     t_be_after = _first_true_idx(hit_be_mat & after_tp1)
 
     tp2_win_mask = tp1_first_mask & (t_tp2_after < t_be_after) & (t_tp2_after < inf_step)
+    tpmax_win_mask = tp1_first_mask & (t_tpmax_after < t_be_after) & (t_tpmax_after < inf_step)
     be_exit_mask = tp1_first_mask & (~tp2_win_mask) & (t_be_after < inf_step)
     tp1_open_end_mask = tp1_first_mask & (~tp2_win_mask) & (~be_exit_mask)
 
@@ -482,6 +725,7 @@ def compute_monte_carlo_first_passage(
 
     p_tp1 = float(np.mean(tp1_first_mask))
     p_tp2 = float(np.mean(tp2_win_mask))
+    p_tpmax = float(np.mean(tpmax_win_mask))
     p_sl = float(np.mean(full_sl_mask))
     p_timeout = float(np.mean(timeout_mask))
     ev_r = float(np.mean(path_r))
@@ -492,8 +736,10 @@ def compute_monte_carlo_first_passage(
         "tp1_scale_out_pct": round(tp1_weight * 100.0, 0),
         "tp1_r_multiple": _safe_round(tp1_r, 2),
         "tp2_r_multiple": _safe_round(tp2_r, 2),
+        "tp_max_r_multiple": _safe_round(tpmax_r, 2),
         "prob_hit_tp1_pct": _safe_round(p_tp1 * 100.0, 1),
         "prob_hit_tp2_pct": _safe_round(p_tp2 * 100.0, 1),
+        "prob_hit_tp_max_pct": _safe_round(p_tpmax * 100.0, 1),
         "prob_full_sl_pct": _safe_round(p_sl * 100.0, 1),
         "prob_timeout_pct": _safe_round(p_timeout * 100.0, 1),
         "expected_value_r": _safe_round(ev_r, 3),

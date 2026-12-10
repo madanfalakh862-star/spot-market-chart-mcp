@@ -494,6 +494,15 @@ async def test_fastapi_rest_routes() -> None:
         assert "BTCUSD" in corr_json["symbols_included"]
         assert "usd_divergence_proxy" in corr_json
 
+        # 24/7 Auto-Scanner status REST endpoint
+        r_scan = await client.get("/api/scanner/status")
+        assert r_scan.status_code == 200
+        scan_json = r_scan.json()
+        assert scan_json["engine_version"] == "quant_bot_v4_numpy_minim_sl"
+        assert "scanner_enabled" in scan_json
+        assert "telegram_configured" in scan_json
+        assert "schedule" in scan_json
+
 
 def _make_synthetic_candles(
     n: int = 320,
@@ -1141,6 +1150,7 @@ async def test_fastmcp_streamable_http_end_to_end() -> None:
                 "backtest_quant_strategy",
                 "calculate_position_size",
                 "get_correlation_matrix",
+                "scan_all_markets",
             }.issubset(tool_names)
 
             xau_res = await mcp_client.call_tool(
@@ -1177,16 +1187,21 @@ async def test_fastmcp_streamable_http_end_to_end() -> None:
             assert quant_data["engine_version"] == "quant_bot_v4_numpy_minim_sl"
             assert "binary_decision" in quant_data
             assert quant_data["binary_decision"]["decision"] in {
+                "EXECUTE_LONG_NOW",
+                "EXECUTE_SHORT_NOW",
                 "EXECUTE_LONG_LIMIT",
                 "EXECUTE_SHORT_LIMIT",
                 "HARD_NO_TRADE",
             }
             assert "heavy_math" in quant_data
             assert quant_data["heavy_math"]["monte_carlo_first_passage"]["n_paths"] == 3000
+            assert "prob_hit_tp_max_pct" in quant_data["heavy_math"]["monte_carlo_first_passage"]
             assert "trade_gate" in quant_data
             assert "candle_confirmation" in quant_data
             assert quant_data["candle_confirmation"]["evaluation_mode"] == "STRICT_CLOSED_CANDLE"
             assert "sniper_execution_plan" in quant_data
+            assert quant_data["sniper_execution_plan"]["tp_derivation_mode"] == "NUMPY_MATH_STRUCTURAL"
+            assert "tp_max_math" in quant_data["sniper_execution_plan"]
             assert "session_context" in quant_data
             assert "market_structure" in quant_data
             assert quant_data["has_volume"] is True
@@ -1335,3 +1350,436 @@ async def test_fastmcp_streamable_http_end_to_end() -> None:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+
+
+@pytest.mark.asyncio
+async def test_auto_scanner_24_7_telegram_dedup_and_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scanner import AutoScannerService, _seconds_until_next_h1_scan
+
+    # 1. Scheduler math: at 10:30:00 UTC -> next scan at 11:01:05 UTC (1865 seconds)
+    assert _seconds_until_next_h1_scan(now_ts=1796812200.0, offset_sec=65) == 1865.0
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:TEST_TOKEN")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "999888777")
+    monkeypatch.setenv("SCANNER_ACCOUNT_BALANCE", "10000")
+    monkeypatch.setenv("SCANNER_RISK_PCT", "1.0")
+
+    sent_messages: list[dict] = []
+
+    def tg_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        sent_messages.append(body)
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": len(sent_messages)}})
+
+    class _FakeMarketService:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        async def get_quant_analysis(self, symbol: str, timeframe: str = "H1", count: int = 300) -> dict:
+            self.calls.append((symbol, timeframe))
+            if symbol == "BTCUSD":
+                return {
+                    "symbol": "BTCUSD",
+                    "timeframe": timeframe,
+                    "closed_bar_close": 50000.0,
+                    "composite_score": 52.0,
+                    "confidence_pct": 78.0,
+                    "trade_gate": {"status": "CLEAR"},
+                    "binary_decision": {
+                        "decision": "EXECUTE_LONG_LIMIT",
+                        "allow_trade": True,
+                        "blockers": [],
+                    },
+                    "candle_confirmation": {"closed_bar_time": 1796810400},
+                    "heavy_math": {
+                        "kalman_filter": {"trend_state": "BULLISH_ACCELERATING", "kalman_fair_value": 49900.0},
+                        "garch_volatility": {"garch_regime": "NORMAL", "sigma_1bar_pct": 0.85},
+                        "ornstein_uhlenbeck": {"half_life_bars": 22.0, "ou_regime": "MODERATE_MEAN_REVERSION"},
+                        "monte_carlo_first_passage": {
+                            "prob_hit_tp1_pct": 64.5,
+                            "prob_full_sl_pct": 29.0,
+                            "expected_value_r": 0.42,
+                        },
+                    },
+                    "sniper_execution_plan": {
+                        "anchor_source": "KALMAN_FAIR_VALUE",
+                        "entry_zone_low": 49800.0,
+                        "entry_zone_high": 50000.0,
+                        "preferred_limit_entry": 49900.0,
+                        "structural_stop_loss": 49100.0,
+                        "structural_sl_atr_mult": 2.0,
+                        "tp1_safe_1_1r": 50780.0,
+                        "break_even_stop_after_tp1": 49940.0,
+                        "take_profit_2r": 51500.0,
+                    },
+                }
+            if symbol == "EURUSD":
+                raise MarketDataError("Quota API is not available", status_code=429)
+            # XAUUSD: HARD_NO_TRADE -> must NOT fetch H4/D1 (2-stage quota save) & must NOT alert
+            return {
+                "symbol": symbol,
+                "timeframe": timeframe,
+                "closed_bar_close": 3780.0,
+                "composite_score": 5.0,
+                "confidence_pct": 12.0,
+                "trade_gate": {"status": "NO_TRADE_LOW_CONVICTION"},
+                "binary_decision": {
+                    "decision": "HARD_NO_TRADE",
+                    "allow_trade": False,
+                    "blockers": ["Low conviction"],
+                },
+                "candle_confirmation": {"closed_bar_time": 1796810400},
+                "heavy_math": {
+                    "kalman_filter": {"trend_state": "FLAT_EQUILIBRIUM"},
+                    "monte_carlo_first_passage": {
+                        "prob_hit_tp1_pct": 35.0,
+                        "prob_full_sl_pct": 60.0,
+                        "expected_value_r": -0.25,
+                    },
+                },
+                "sniper_execution_plan": {},
+            }
+
+        async def calculate_position_size(self, **kwargs) -> dict:
+            return {
+                "account_balance_usd": 10000.0,
+                "requested_risk_pct": 1.0,
+                "risk_amount_usd": 100.0,
+                "structural_sizing": {
+                    "structural_standard_lots": 0.125,
+                    "tp1_scale_out_lots_60pct": 0.075,
+                    "tp2_runner_lots_40pct": 0.05,
+                },
+            }
+
+    fake_svc = _FakeMarketService()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(tg_handler)) as tg_client:
+        scanner = AutoScannerService(
+            service=fake_svc,  # type: ignore[arg-type]
+            http_client=tg_client,
+            inter_symbol_delay_sec=0.0,
+            per_symbol_timeout_sec=10.0,
+        )
+
+        # 2. First scan: BTCUSD passes H1+H4+D1 -> sends 1 Telegram alert; EURUSD fails closed cleanly
+        status1 = await scanner.scan_once(
+            timeframe="H1", send_alerts=True, symbols=["BTCUSD", "EURUSD"]
+        )
+        assert status1["total_scans"] == 1
+        assert status1["alerts_sent"] == 1
+        assert status1["active_signals_count"] == 1
+        assert status1["latest_results"]["BTCUSD"]["binary_decision"] == "EXECUTE_LONG_LIMIT"
+        assert status1["latest_results"]["BTCUSD"]["alert_sent"] is True
+        assert status1["latest_results"]["EURUSD"]["binary_decision"] == "HARD_NO_TRADE"
+        assert status1["latest_results"]["EURUSD"]["status"] in {
+            "DATA_ERROR_FAIL_CLOSED",
+            "MARKET_CLOSED_SKIPPED",
+        }
+        assert len(sent_messages) == 1
+        assert "EXECUTE_LONG_LIMIT" in sent_messages[0]["text"]
+        assert "TP1 Safe" in sent_messages[0]["text"]
+
+        # 3. Second scan on same closed H1 bar -> deduplicated (0 duplicate Telegram alerts!)
+        status2 = await scanner.scan_once(
+            timeframe="H1", send_alerts=True, symbols=["BTCUSD"]
+        )
+        assert status2["alerts_sent"] == 1
+        assert status2["latest_results"]["BTCUSD"]["alert_sent"] is False
+        assert len(sent_messages) == 1
+
+        # 4. Test Telegram ping helper
+        ping = await scanner.send_test_telegram()
+        assert ping["ok"] is True
+        assert ping["sent"] is True
+        assert len(sent_messages) == 2
+
+
+def test_math_derived_tp_targets_and_now_vs_limit_classification() -> None:
+    """Verify NumPy math-derived TP1/TP2/TP Max monotonic structure and NOW vs LIMIT binary decisions."""
+    from quant_engine import _build_binary_decision, compute_quant_analysis
+
+    # Synthetic clean uptrend candles with realistic wicks
+    base_ts = 1796000000
+    candles: list[dict] = []
+    price = 3700.0
+    for i in range(260):
+        step = 0.65 + (0.35 if i % 7 != 0 else -0.9)
+        o = price
+        c = o + step
+        h = max(o, c) + 1.15
+        l = min(o, c) - 0.95
+        candles.append(
+            {
+                "time": base_ts + i * 3600,
+                "open": round(o, 2),
+                "high": round(h, 2),
+                "low": round(l, 2),
+                "close": round(c, 2),
+                "volume": 0.0,
+            }
+        )
+        price = c
+
+    rep = compute_quant_analysis(
+        symbol="XAUUSD",
+        timeframe="H1",
+        candles=candles,
+        decimals=2,
+    )
+    sniper = rep["sniper_execution_plan"]
+    mc = rep["heavy_math"]["monte_carlo_first_passage"]
+
+    assert sniper["tp_derivation_mode"] == "NUMPY_MATH_STRUCTURAL"
+    assert sniper["tp1_math"] is not None
+    assert sniper["tp2_math"] is not None
+    assert sniper["tp_max_math"] is not None
+    assert sniper["tp1_math_source"] != "BASELINE_ATR"
+    assert sniper["tp2_math_source"] != "BASELINE_ATR"
+    assert sniper["tp_max_math_source"] != "BASELINE_ATR"
+    assert sniper["tp1_math"] < sniper["tp2_math"] < sniper["tp_max_math"]
+    assert 0.0 <= mc["prob_hit_tp_max_pct"] <= mc["prob_hit_tp1_pct"] <= 100.0
+
+    # Verify NOW vs LIMIT binary decision differentiation
+    common_args = dict(
+        bias="LONG",
+        trade_gate={"status": "CLEAR"},
+        kalman={"kalman_velocity_atr": 0.08},
+        garch={"garch_regime": "NORMAL", "vol_expansion_ratio": 1.0},
+        ou={"ou_regime": "TRENDING_NON_STATIONARY", "ou_zscore": 0.5, "half_life_bars": None},
+        monte_carlo={"prob_full_sl_pct": 28.0, "prob_hit_tp1_pct": 66.0, "expected_value_r": 0.45},
+    )
+    dec_now = _build_binary_decision(**common_args, recommended_entry_mode="MARKET_NOW")
+    assert dec_now["allow_trade"] is True
+    assert dec_now["decision"] == "EXECUTE_LONG_NOW"
+    assert dec_now["execution_style"] == "MARKET_NOW_AT_FAIR_VALUE"
+
+    dec_lim = _build_binary_decision(**common_args, recommended_entry_mode="LIMIT_PULLBACK")
+    assert dec_lim["allow_trade"] is True
+    assert dec_lim["decision"] == "EXECUTE_LONG_LIMIT"
+
+
+@pytest.mark.asyncio
+async def test_telegram_remote_bot_2way_menu_controls_and_security(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 2-way Telegram inline keyboard remote control, M15/H1 toggle, pair picker, quant report, and chat_id security."""
+    from scanner import AutoScannerService
+    from telegram_bot import TelegramRemoteBot
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "dummy-remote-token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "777555333")
+    monkeypatch.setenv("SCANNER_TIMEFRAME", "M15")
+
+    api_calls: list[tuple[str, dict]] = []
+
+    def tg_handler(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+        api_calls.append((method, body))
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": len(api_calls)}})
+
+    class _FakeRemoteService:
+        async def get_multi_market_overview(self) -> dict:
+            return {
+                "markets": {
+                    "XAUUSD": {"bid": 3772.10, "ask": 3772.40, "spread": 0.30, "source": "Swissquote"},
+                    "BTCUSD": {"bid": 95100.0, "ask": 95101.0, "spread": 1.0, "source": "Binance"},
+                }
+            }
+
+        async def get_quant_analysis(self, symbol: str, timeframe: str = "M15", count: int = 300) -> dict:
+            return {
+                "symbol": symbol,
+                "timeframe": timeframe,
+                "closed_bar_close": 95100.0 if symbol == "BTCUSD" else 3772.0,
+                "composite_score": 55.0,
+                "confidence_pct": 81.0,
+                "regime_mode": "TRENDING",
+                "bias": "LONG",
+                "trade_gate": {"status": "CLEAR"},
+                "binary_decision": {
+                    "decision": "EXECUTE_LONG_NOW",
+                    "allow_trade": True,
+                    "blockers": [],
+                },
+                "candle_confirmation": {"closed_bar_time": 1796810400},
+                "top_bullish_drivers": [{"name": "KALMAN_SLOPE"}, {"name": "SUPERTREND"}],
+                "heavy_math": {
+                    "kalman_filter": {"trend_state": "BULLISH_DRIFT", "kalman_fair_value": 95050.0},
+                    "garch_volatility": {"garch_regime": "NORMAL", "sigma_1bar_pct": 0.62},
+                    "ornstein_uhlenbeck": {"half_life_bars": 26.0, "ou_regime": "SLOW_DRIFT_TRENDING"},
+                    "monte_carlo_first_passage": {
+                        "prob_hit_tp1_pct": 66.2,
+                        "prob_hit_tp2_pct": 44.5,
+                        "prob_hit_tp_max_pct": 21.8,
+                        "prob_full_sl_pct": 28.4,
+                        "expected_value_r": 0.48,
+                        "tp1_r_multiple": 1.28,
+                        "tp2_r_multiple": 2.24,
+                        "tp_max_r_multiple": 3.55,
+                    },
+                },
+                "sniper_execution_plan": {
+                    "recommended_entry_mode": "MARKET_NOW",
+                    "anchor_source": "KALMAN_FAIR_VALUE",
+                    "entry_price_active": 95100.0,
+                    "entry_zone_low": 94950.0,
+                    "entry_zone_high": 95120.0,
+                    "preferred_limit_entry": 95035.0,
+                    "structural_stop_loss": 94100.0,
+                    "structural_sl_atr_mult": 2.1,
+                    "tp1_math": 96380.0,
+                    "tp1_r_multiple": 1.28,
+                    "tp1_math_source": "MC_P62_SR_FRONT_RUN",
+                    "break_even_stop_after_tp1": 95150.0,
+                    "tp2_math": 97340.0,
+                    "tp2_r_multiple": 2.24,
+                    "tp2_math_source": "MC_MEDIAN_STRUCTURAL_SR",
+                    "tp_max_math": 98650.0,
+                    "tp_max_r_multiple": 3.55,
+                    "tp_max_math_source": "MC_P80_GARCH_VOL_CONE",
+                },
+            }
+
+        async def calculate_position_size(self, **kwargs) -> dict:
+            bal = kwargs.get("account_balance", 10000.0)
+            rk = kwargs.get("risk_pct", 1.0)
+            return {
+                "account_balance_usd": bal,
+                "requested_risk_pct": rk,
+                "risk_amount_usd": round(bal * rk / 100.0, 2),
+                "structural_sizing": {
+                    "structural_standard_lots": 0.025,
+                    "tp1_scale_out_lots_60pct": 0.015,
+                    "tp2_runner_lots_40pct": 0.01,
+                },
+            }
+
+        async def get_correlation_matrix(self, timeframe: str = "H1", count: int = 150) -> dict:
+            return {
+                "usd_divergence_proxy": "GOLD_OUTPERFORMING_USD",
+                "matrix": {"XAUUSD": {"EURUSD": 0.62, "GBPUSD": 0.55, "USDJPY": -0.48, "BTCUSD": 0.21}},
+                "pca_factors": {
+                    "available": True,
+                    "pc1_variance_explained_pct": 58.4,
+                    "gold_factor_attribution": {
+                        "dominant_driver": "PURE GOLD SAFE-HAVEN FLOW",
+                        "macro_usd_factor_pct": 38.0,
+                        "idiosyncratic_safe_haven_pct": 62.0,
+                    },
+                },
+            }
+
+    fake_svc = _FakeRemoteService()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(tg_handler)) as tg_client:
+        scanner = AutoScannerService(
+            service=fake_svc,  # type: ignore[arg-type]
+            http_client=tg_client,
+            inter_symbol_delay_sec=0.0,
+            per_symbol_timeout_sec=10.0,
+        )
+        bot = TelegramRemoteBot(
+            scanner=scanner,
+            service=fake_svc,  # type: ignore[arg-type]
+            http_client=tg_client,
+        )
+
+        # 1. Unauthorized user must be rejected
+        unauth = await bot.process_update(
+            {"message": {"chat": {"id": 111222333}, "text": "/menu"}}
+        )
+        assert unauth["handled"] is False
+        assert unauth["reason"] == "unauthorized"
+
+        # 2. Authorized /menu renders main inline keyboard
+        r_menu = await bot.process_update(
+            {"message": {"chat": {"id": 777555333}, "text": "/menu"}}
+        )
+        assert r_menu["handled"] is True
+        assert api_calls[-1][0] == "sendMessage"
+        assert "QUANT BOT v4 — REMOTE CONTROL" in api_calls[-1][1]["text"]
+        assert "inline_keyboard" in api_calls[-1][1]["reply_markup"]
+
+        # 3. Toggle TF M15 -> H1 via inline button
+        r_tf = await bot.process_update(
+            {
+                "callback_query": {
+                    "id": "cq1",
+                    "data": "cb:toggle_tf",
+                    "message": {"message_id": 1, "chat": {"id": 777555333}},
+                }
+            }
+        )
+        assert r_tf["handled"] is True
+        assert scanner.timeframe == "H1"
+
+        # 4. Pair preset gold_btc + toggle EURUSD
+        await bot.process_update(
+            {
+                "callback_query": {
+                    "id": "cq2",
+                    "data": "cb:pair_preset:gold_btc",
+                    "message": {"message_id": 1, "chat": {"id": 777555333}},
+                }
+            }
+        )
+        assert scanner.active_symbols == ["XAUUSD", "BTCUSD"]
+
+        # 5. Update balance & risk via /risk 2500 1.5
+        r_risk = await bot.process_update(
+            {"message": {"chat": {"id": 777555333}, "text": "/risk 2500 1.5"}}
+        )
+        assert r_risk["handled"] is True
+        assert scanner.risk_profile == (2500.0, 1.5)
+
+        # 6. Live prices button (0 Twelve Data credits)
+        r_px = await bot.process_update(
+            {
+                "callback_query": {
+                    "id": "cq3",
+                    "data": "cb:prices",
+                    "message": {"message_id": 1, "chat": {"id": 777555333}},
+                }
+            }
+        )
+        assert r_px["handled"] is True
+        assert "HARGA LIVE REAL-TIME" in api_calls[-1][1]["text"]
+
+        # 7. On-demand Quant analysis renders BUY SEKARANG + Math TP1/TP2/TP Max
+        r_q = await bot.process_update(
+            {
+                "callback_query": {
+                    "id": "cq4",
+                    "data": "cb:qrun:BTCUSD:M15",
+                    "message": {"message_id": 1, "chat": {"id": 777555333}},
+                }
+            }
+        )
+        assert r_q["handled"] is True
+        sent_text = api_calls[-1][1]["text"]
+        assert "BUY SEKARANG (MARKET)" in sent_text
+        assert "EXECUTE_LONG_NOW" in sent_text
+        assert "TP1 Safe" in sent_text
+        assert "TP2 Core" in sent_text
+        assert "TP Max" in sent_text
+        assert "MC P80 + GARCH Cone" in sent_text
+        assert "$2500.0" in sent_text
+
+        # 8. Scan Now via button
+        r_sc = await bot.process_update(
+            {
+                "callback_query": {
+                    "id": "cq5",
+                    "data": "cb:scan_now",
+                    "message": {"message_id": 1, "chat": {"id": 777555333}},
+                }
+            }
+        )
+        assert r_sc["handled"] is True
+        assert "HASIL SCAN LANGSUNG" in api_calls[-1][1]["text"]
+
+        await scanner.stop()
+
+

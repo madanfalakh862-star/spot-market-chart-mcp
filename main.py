@@ -13,6 +13,8 @@ from fastapi.staticfiles import StaticFiles
 from config import SYMBOLS, TIMEFRAMES, get_twelvedata_api_key
 from market_data import MarketDataError, market_service
 from mcp_server import mcp
+from scanner import auto_scanner, get_telegram_config
+from telegram_bot import telegram_remote_bot
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -23,9 +25,13 @@ mcp_app = mcp.http_app(path="/mcp", stateless_http=True)
 @asynccontextmanager
 async def _combined_lifespan(fastapi_app: FastAPI):
     async with mcp_app.lifespan(fastapi_app):
+        await auto_scanner.start()
+        await telegram_remote_bot.start()
         try:
             yield
         finally:
+            await telegram_remote_bot.stop()
+            await auto_scanner.stop()
             await market_service.close()
 
 
@@ -52,11 +58,18 @@ async def serve_index() -> FileResponse:
 @app.get("/health")
 async def health_check() -> dict[str, Any]:
     """Return service health and runtime metadata."""
+    tg_token, tg_chat = get_telegram_config()
+    scanner_status = auto_scanner.get_status()
+    tg_remote = telegram_remote_bot.get_status()
     return {
         "status": "ok",
         "service": "spot-market-chart-mcp",
         "mcp_endpoint": "/ai/mcp",
         "twelvedata_configured": bool(get_twelvedata_api_key()),
+        "scanner_running": scanner_status["scanner_running"],
+        "scanner_timeframe": scanner_status["scan_timeframe"],
+        "telegram_configured": bool(tg_token and tg_chat),
+        "telegram_remote_running": tg_remote["polling_running"],
         "symbols": list(SYMBOLS.keys()),
         "timeframes": list(TIMEFRAMES.keys()),
     }
@@ -202,3 +215,68 @@ async def api_quant_position_size(
 async def api_overview() -> dict[str, Any]:
     """Return live quotes across all supported Spot symbols."""
     return await market_service.get_multi_market_overview()
+
+
+@app.get("/api/scanner/status")
+async def api_scanner_status() -> dict[str, Any]:
+    """Return 24/7 Auto-Scanner health, schedule, Telegram remote status, and latest scan."""
+    status = auto_scanner.get_status()
+    status["telegram_remote"] = telegram_remote_bot.get_status()
+    return status
+
+
+@app.post("/api/scanner/toggle")
+async def api_scanner_toggle(
+    enabled: bool = Query(...),
+    notify_telegram: bool = Query(default=False),
+) -> dict[str, Any]:
+    """Enable or disable the 24/7 background Auto-Scanner loop at runtime."""
+    status = await auto_scanner.set_enabled(enabled=enabled, notify_telegram=notify_telegram)
+    status["telegram_remote"] = telegram_remote_bot.get_status()
+    return status
+
+
+@app.post("/api/scanner/config")
+async def api_scanner_config(
+    timeframe: str | None = Query(default=None),
+    symbols: str | None = Query(default=None),
+    account_balance: float | None = Query(default=None, gt=0),
+    risk_pct: float | None = Query(default=None, gt=0, le=25.0),
+) -> dict[str, Any]:
+    """Update runtime Auto-Scanner timeframe (M15/H1), active pairs, and risk profile."""
+    try:
+        if timeframe is not None:
+            auto_scanner.set_timeframe(timeframe)
+        if symbols is not None:
+            parsed = [s.strip() for s in symbols.split(",") if s.strip()]
+            auto_scanner.set_active_symbols(parsed)
+        if account_balance is not None or risk_pct is not None:
+            cur_bal, cur_risk = auto_scanner.risk_profile
+            auto_scanner.set_risk_profile(
+                account_balance if account_balance is not None else cur_bal,
+                risk_pct if risk_pct is not None else cur_risk,
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    status = auto_scanner.get_status()
+    status["telegram_remote"] = telegram_remote_bot.get_status()
+    return status
+
+
+@app.post("/api/scanner/run")
+async def api_scanner_run(
+    timeframe: str | None = Query(default=None),
+    send_alerts: bool = Query(default=False),
+) -> dict[str, Any]:
+    """Trigger an immediate paced scan across active pairs (optionally dispatching Telegram alerts)."""
+    try:
+        return await auto_scanner.scan_once(timeframe=timeframe, send_alerts=send_alerts)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/scanner/test-telegram")
+async def api_scanner_test_telegram() -> dict[str, Any]:
+    """Send a test notification to verify TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID."""
+    return await auto_scanner.send_test_telegram()
+

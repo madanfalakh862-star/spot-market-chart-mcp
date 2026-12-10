@@ -242,3 +242,28 @@ async def get_correlation_matrix(
         raise ToolError(str(exc)) from exc
     except MarketDataError as exc:
         raise ToolError(exc.detail) from exc
+
+
+@mcp.tool()
+async def scan_all_markets(
+    timeframe: str = "H1",
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """Scan all 5 pairs (XAUUSD, EURUSD, GBPUSD, USDJPY, BTCUSD) via the 24/7 Quant Bot v4 Minim-SL scanner.
+
+    Returns active EXECUTE signals vs HARD_NO_TRADE pairs, Monte Carlo TP1/Full-SL probabilities,
+    sniper limit zones, and Telegram auto-scanner status. Reuses the latest cached hourly scan unless
+    force_refresh=True or no scan has run yet (preserving Twelve Data quota).
+    """
+    from scanner import auto_scanner
+
+    status = auto_scanner.get_status()
+    if not force_refresh and status.get("latest_results"):
+        return status
+    try:
+        return await auto_scanner.scan_once(timeframe=timeframe, send_alerts=False)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+    except MarketDataError as exc:
+        raise ToolError(exc.detail) from exc
+

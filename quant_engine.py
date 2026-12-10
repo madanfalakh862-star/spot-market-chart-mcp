@@ -15,6 +15,7 @@ from heavy_math import (
     compute_garch11_forecast,
     compute_kalman_filter,
     compute_kalman_filter_series,
+    compute_math_tp_targets,
     compute_monte_carlo_first_passage,
     compute_ornstein_uhlenbeck,
     compute_pca_factor_decomposition,
@@ -1056,7 +1057,11 @@ def _build_sniper_execution_plan(
     trade_gate_status: str,
     kalman_fair_value: float | None = None,
 ) -> dict[str, Any]:
-    """Build objective Sniper Pullback Entry Zone + Anti-Sweep Minim-SL Plan (TP1 1.1R 60% + BE+, TP2 2.0R)."""
+    """Build objective Entry Plan (MARKET_NOW vs LIMIT_PULLBACK) + Anti-Sweep Minim-SL Plan.
+
+    TP1, TP2, and TP Max are subsequently derived by `compute_math_tp_targets` from Monte Carlo
+    first-passage MFE quantiles + GARCH(1,1) volatility cones + OU equilibrium + S/R structure.
+    """
     recent_w = min(12, len(highs))
     imp_high = max(highs[-recent_w:])
     imp_low = min(lows[-recent_w:])
@@ -1066,9 +1071,9 @@ def _build_sniper_execution_plan(
     anchor_sources: list[tuple[float, str]] = []
 
     if is_long:
-        if kalman_fair_value is not None and (last_close - 2.5 * atr_safe) <= kalman_fair_value <= last_close:
+        if kalman_fair_value is not None and (last_close - 2.5 * atr_safe) <= kalman_fair_value <= (last_close + 0.5 * atr_safe):
             anchor_sources.append((kalman_fair_value, "KALMAN_FAIR_VALUE"))
-        if ema21 is not None and (last_close - 3.0 * atr_safe) <= ema21 <= last_close:
+        if ema21 is not None and (last_close - 3.0 * atr_safe) <= ema21 <= (last_close + 0.5 * atr_safe):
             anchor_sources.append((ema21, "EMA21"))
         bull_fvg = market_structure.get("nearest_bullish_fvg")
         if isinstance(bull_fvg, dict) and float(bull_fvg["high"]) <= last_close:
@@ -1084,35 +1089,46 @@ def _build_sniper_execution_plan(
             anchor = last_close - 0.50 * atr_safe
             anchor_label = "ATR_PULLBACK_0.5"
 
+        dist_to_fv_atr = (last_close - anchor) / atr_safe
         zone_high = min(last_close, anchor + 0.25 * atr_safe)
-        zone_low = anchor - 0.25 * atr_safe
+        zone_low = min(zone_high, anchor - 0.25 * atr_safe)
         preferred_entry = (zone_low + zone_high) / 2.0
 
-        # Anti-Sweep Structural SL behind nearest confirmed swing low + 0.5*ATR buffer (min 2.0*ATR for Minim-SL)
+        if trade_gate_status.startswith("NO_TRADE"):
+            recommended_entry_mode = "NO_ORDER"
+            entry_active = preferred_entry
+        elif trade_gate_status == "CLEAR" and -0.50 <= dist_to_fv_atr <= 0.45:
+            recommended_entry_mode = "MARKET_NOW"
+            entry_active = last_close
+        else:
+            recommended_entry_mode = "LIMIT_PULLBACK"
+            entry_active = preferred_entry
+
+        sl_ref = min(entry_active, preferred_entry)
         swing_lows = [
             float(s["price"])
             for s in (market_structure.get("recent_swing_lows") or [])
-            if float(s["price"]) < preferred_entry
+            if float(s["price"]) < sl_ref
         ]
         if swing_lows:
             nearest_sl_swing = max(swing_lows)
             raw_sl = nearest_sl_swing - 0.50 * atr_safe
             sl_source = "SWING_LOW_PLUS_0.5_ATR_ANTISWEEP"
         else:
-            raw_sl = preferred_entry - 2.20 * atr_safe
+            raw_sl = sl_ref - 2.20 * atr_safe
             sl_source = "MINIM_SL_2.2_ATR_ANTISWEEP"
 
-        sl_dist = max(2.00 * atr_safe, min(3.20 * atr_safe, preferred_entry - raw_sl))
-        structural_sl = preferred_entry - sl_dist
-        tp1_safe = preferred_entry + 1.10 * sl_dist
-        tp2_runner = preferred_entry + 2.00 * sl_dist
-        tp_3r = preferred_entry + 3.00 * sl_dist
-        be_stop = preferred_entry + 0.05 * sl_dist
-        invalidation = f"Cancel LONG limit if {timeframe} candle closes below {_safe_round(structural_sl, price_dec)}"
+        sl_dist = max(2.00 * atr_safe, min(3.20 * atr_safe, entry_active - raw_sl))
+        structural_sl = entry_active - sl_dist
+        tp1_safe = entry_active + 1.10 * sl_dist
+        tp2_runner = entry_active + 2.00 * sl_dist
+        tp_3r = entry_active + 3.00 * sl_dist
+        be_stop = entry_active + 0.05 * sl_dist
+        invalidation = f"Cancel LONG setup if {timeframe} candle closes below {_safe_round(structural_sl, price_dec)}"
     else:
-        if kalman_fair_value is not None and last_close <= kalman_fair_value <= (last_close + 2.5 * atr_safe):
+        if kalman_fair_value is not None and (last_close - 0.5 * atr_safe) <= kalman_fair_value <= (last_close + 2.5 * atr_safe):
             anchor_sources.append((kalman_fair_value, "KALMAN_FAIR_VALUE"))
-        if ema21 is not None and last_close <= ema21 <= (last_close + 3.0 * atr_safe):
+        if ema21 is not None and (last_close - 0.5 * atr_safe) <= ema21 <= (last_close + 3.0 * atr_safe):
             anchor_sources.append((ema21, "EMA21"))
         bear_fvg = market_structure.get("nearest_bearish_fvg")
         if isinstance(bear_fvg, dict) and float(bear_fvg["low"]) >= last_close:
@@ -1128,49 +1144,74 @@ def _build_sniper_execution_plan(
             anchor = last_close + 0.50 * atr_safe
             anchor_label = "ATR_PULLBACK_0.5"
 
+        dist_to_fv_atr = (anchor - last_close) / atr_safe
         zone_low = max(last_close, anchor - 0.25 * atr_safe)
-        zone_high = anchor + 0.25 * atr_safe
+        zone_high = max(zone_low, anchor + 0.25 * atr_safe)
         preferred_entry = (zone_low + zone_high) / 2.0
 
+        if trade_gate_status.startswith("NO_TRADE"):
+            recommended_entry_mode = "NO_ORDER"
+            entry_active = preferred_entry
+        elif trade_gate_status == "CLEAR" and -0.50 <= dist_to_fv_atr <= 0.45:
+            recommended_entry_mode = "MARKET_NOW"
+            entry_active = last_close
+        else:
+            recommended_entry_mode = "LIMIT_PULLBACK"
+            entry_active = preferred_entry
+
+        sl_ref = max(entry_active, preferred_entry)
         swing_highs = [
             float(s["price"])
             for s in (market_structure.get("recent_swing_highs") or [])
-            if float(s["price"]) > preferred_entry
+            if float(s["price"]) > sl_ref
         ]
         if swing_highs:
             nearest_sh_swing = min(swing_highs)
             raw_sl = nearest_sh_swing + 0.50 * atr_safe
             sl_source = "SWING_HIGH_PLUS_0.5_ATR_ANTISWEEP"
         else:
-            raw_sl = preferred_entry + 2.20 * atr_safe
+            raw_sl = sl_ref + 2.20 * atr_safe
             sl_source = "MINIM_SL_2.2_ATR_ANTISWEEP"
 
-        sl_dist = max(2.00 * atr_safe, min(3.20 * atr_safe, raw_sl - preferred_entry))
-        structural_sl = preferred_entry + sl_dist
-        tp1_safe = preferred_entry - 1.10 * sl_dist
-        tp2_runner = preferred_entry - 2.00 * sl_dist
-        tp_3r = preferred_entry - 3.00 * sl_dist
-        be_stop = preferred_entry - 0.05 * sl_dist
-        invalidation = f"Cancel SHORT limit if {timeframe} candle closes above {_safe_round(structural_sl, price_dec)}"
+        sl_dist = max(2.00 * atr_safe, min(3.20 * atr_safe, raw_sl - entry_active))
+        structural_sl = entry_active + sl_dist
+        tp1_safe = entry_active - 1.10 * sl_dist
+        tp2_runner = entry_active - 2.00 * sl_dist
+        tp_3r = entry_active - 3.00 * sl_dist
+        be_stop = entry_active - 0.05 * sl_dist
+        invalidation = f"Cancel SHORT setup if {timeframe} candle closes above {_safe_round(structural_sl, price_dec)}"
 
     return {
-        "order_type": "NO_ORDER" if trade_gate_status.startswith("NO_TRADE") else "LIMIT_PULLBACK",
+        "order_type": recommended_entry_mode,
+        "recommended_entry_mode": recommended_entry_mode,
+        "dist_to_fair_value_atr": _safe_round(dist_to_fv_atr, 2),
         "bias": bias,
         "anchor_source": anchor_label,
         "entry_zone_low": _safe_round(zone_low, price_dec),
         "entry_zone_high": _safe_round(zone_high, price_dec),
         "preferred_limit_entry": _safe_round(preferred_entry, price_dec),
+        "entry_price_active": _safe_round(entry_active, price_dec),
         "structural_stop_loss": _safe_round(structural_sl, price_dec),
         "structural_sl_distance": _safe_round(sl_dist, price_dec + 1),
         "structural_sl_atr_mult": _safe_round(sl_dist / atr_safe, 2),
         "structural_sl_source": sl_source,
+        "tp_derivation_mode": "NUMPY_MATH_STRUCTURAL",
         "tp1_safe_1_1r": _safe_round(tp1_safe, price_dec),
+        "tp1_math": _safe_round(tp1_safe, price_dec),
+        "tp1_r_multiple": 1.10,
+        "tp1_math_source": "BASELINE_ATR",
         "tp1_scale_out_pct": 60,
         "break_even_stop_after_tp1": _safe_round(be_stop, price_dec),
         "take_profit_2r": _safe_round(tp2_runner, price_dec),
+        "tp2_math": _safe_round(tp2_runner, price_dec),
+        "tp2_r_multiple": 2.00,
+        "tp2_math_source": "BASELINE_ATR",
         "tp2_runner_pct": 40,
         "take_profit_3r": _safe_round(tp_3r, price_dec),
-        "management_rule": "At TP1 (1.1R), bank 60% profit and move remaining 40% SL to break_even_stop_after_tp1 (0% full-SL risk).",
+        "tp_max_math": _safe_round(tp_3r, price_dec),
+        "tp_max_r_multiple": 3.00,
+        "tp_max_math_source": "BASELINE_ATR",
+        "management_rule": "At TP1 (Math Safe), bank 60% profit and move remaining 40% SL to break_even_stop_after_tp1 (0% full-SL risk); trail runner toward TP2 / TP Max.",
         "invalidation_rule": invalidation,
     }
 
@@ -1184,8 +1225,9 @@ def _build_binary_decision(
     monte_carlo: dict[str, Any],
     max_full_sl_prob_pct: float = 42.0,
     min_ev_r: float = 0.10,
+    recommended_entry_mode: str = "LIMIT_PULLBACK",
 ) -> dict[str, Any]:
-    """Strict binary quantitative verdict (EXECUTE vs HARD_NO_TRADE) — zero ambiguous 'if up/if down' guessing."""
+    """Strict binary quantitative verdict (EXECUTE_*_NOW / EXECUTE_*_LIMIT vs HARD_NO_TRADE)."""
     blockers: list[str] = []
     gate_status = str(trade_gate.get("status") or "CLEAR")
     if gate_status == "NO_TRADE_VOLATILITY_SHOCK":
@@ -1240,21 +1282,31 @@ def _build_binary_decision(
             "rule": "HARD_NO_TRADE: Do NOT suggest alternative 'if it breaks up buy / if down sell' entries. Stay flat.",
         }
 
-    decision_label = "EXECUTE_LONG_LIMIT" if bias == "LONG" else "EXECUTE_SHORT_LIMIT"
+    is_market_now = recommended_entry_mode == "MARKET_NOW" and gate_status == "CLEAR"
+    if is_market_now:
+        decision_label = "EXECUTE_LONG_NOW" if bias == "LONG" else "EXECUTE_SHORT_NOW"
+        exec_style = "MARKET_NOW_AT_FAIR_VALUE"
+        rule_text = (
+            f"{decision_label}: Price is at Kalman/EMA Fair Value on closed bar — enter NOW with "
+            f"structural_stop_loss; bank 60% at tp1_math and move SL to break-even."
+        )
+    else:
+        decision_label = "EXECUTE_LONG_LIMIT" if bias == "LONG" else "EXECUTE_SHORT_LIMIT"
+        exec_style = "LIMIT_PULLBACK_ONLY" if gate_status == "WAIT_PULLBACK" else "LIMIT_PULLBACK_SNIPER"
+        rule_text = (
+            f"{decision_label}: Place limit order inside sniper_execution_plan.entry_zone with "
+            f"structural_stop_loss; bank 60% at tp1_math and move SL to break-even."
+        )
+
     return {
         "decision": decision_label,
         "allow_trade": True,
-        "execution_style": (
-            "LIMIT_PULLBACK_ONLY" if gate_status == "WAIT_PULLBACK" else "LIMIT_PULLBACK_SNIPER"
-        ),
+        "execution_style": exec_style,
         "prob_hit_tp1_pct": p_tp1,
         "prob_full_sl_pct": p_sl,
         "expected_value_r": ev_r,
         "blockers": [],
-        "rule": (
-            f"{decision_label}: Place limit order inside sniper_execution_plan.entry_zone with "
-            f"structural_stop_loss; bank 60% at tp1_safe_1_1r and move SL to break-even."
-        ),
+        "rule": rule_text,
     }
 
 
@@ -1691,8 +1743,46 @@ def compute_quant_analysis(
         kalman_fair_value=kalman_info.get("kalman_fair_value"),
     )
 
-    # 3,000-Path Fat-Tail Monte Carlo First-Passage Probability & EV Simulation
+    # 3,000-Path Math-Derived TP1 / TP2 / TP Max (Monte Carlo MFE + GARCH + OU + S/R Structure)
     closed_bar_time = int(candles[-1]["time"])
+    active_entry = float(sniper_execution_plan["entry_price_active"])
+    structural_sl_val = float(sniper_execution_plan["structural_stop_loss"])
+    math_tps = compute_math_tp_targets(
+        symbol=symbol,
+        last_bar_time=closed_bar_time,
+        opens=opens_np,
+        highs=highs_np,
+        lows=lows_np,
+        closes=closes_np,
+        bias=bias,
+        entry_price=active_entry,
+        stop_loss=structural_sl_val,
+        atr_safe=atr_safe,
+        market_structure=market_structure,
+        garch_info=garch_raw,
+        kalman_info=kalman_info,
+        ou_info=ou_info,
+        price_dec=price_dec,
+        n_paths=3000,
+        horizon_bars=36,
+    )
+    sim_cache = math_tps.pop("_sim_cache", None)
+    sniper_execution_plan["tp1_safe_1_1r"] = math_tps["tp1_price"]
+    sniper_execution_plan["tp1_math"] = math_tps["tp1_price"]
+    sniper_execution_plan["tp1_r_multiple"] = math_tps["tp1_r_multiple"]
+    sniper_execution_plan["tp1_math_source"] = math_tps["tp1_math_source"]
+    sniper_execution_plan["take_profit_2r"] = math_tps["tp2_price"]
+    sniper_execution_plan["tp2_math"] = math_tps["tp2_price"]
+    sniper_execution_plan["tp2_r_multiple"] = math_tps["tp2_r_multiple"]
+    sniper_execution_plan["tp2_math_source"] = math_tps["tp2_math_source"]
+    sniper_execution_plan["take_profit_3r"] = math_tps["tp_max_price"]
+    sniper_execution_plan["tp_max_math"] = math_tps["tp_max_price"]
+    sniper_execution_plan["tp_max_r_multiple"] = math_tps["tp_max_r_multiple"]
+    sniper_execution_plan["tp_max_math_source"] = math_tps["tp_max_math_source"]
+    sniper_execution_plan["mfe_median_atr"] = math_tps["mfe_median_atr"]
+    sniper_execution_plan["mfe_p80_atr"] = math_tps["mfe_p80_atr"]
+
+    # 3,000-Path Fat-Tail Monte Carlo First-Passage Probability & EV Simulation (reusing exact paths)
     mc_info = compute_monte_carlo_first_passage(
         symbol=symbol,
         last_bar_time=closed_bar_time,
@@ -1701,15 +1791,17 @@ def compute_quant_analysis(
         lows=lows_np,
         closes=closes_np,
         bias=bias,
-        entry_price=float(sniper_execution_plan["preferred_limit_entry"]),
-        stop_loss=float(sniper_execution_plan["structural_stop_loss"]),
-        tp1_price=float(sniper_execution_plan["tp1_safe_1_1r"]),
-        tp2_price=float(sniper_execution_plan["take_profit_2r"]),
+        entry_price=active_entry,
+        stop_loss=structural_sl_val,
+        tp1_price=float(sniper_execution_plan["tp1_math"]),
+        tp2_price=float(sniper_execution_plan["tp2_math"]),
+        tp_max_price=float(sniper_execution_plan["tp_max_math"]),
         garch_info=garch_raw,
         kalman_info=kalman_info,
         ou_info=ou_info,
         n_paths=3000,
         horizon_bars=36,
+        precomputed_paths=sim_cache,
     )
 
     garch_public = {
@@ -1723,9 +1815,11 @@ def compute_quant_analysis(
         garch=garch_public,
         ou=ou_info,
         monte_carlo=mc_info,
+        recommended_entry_mode=str(sniper_execution_plan.get("recommended_entry_mode") or "LIMIT_PULLBACK"),
     )
     if not binary_decision["allow_trade"]:
         sniper_execution_plan["order_type"] = "NO_ORDER"
+        sniper_execution_plan["recommended_entry_mode"] = "NO_ORDER"
 
     # Session Context & Closed-Candle Confirmation Metadata
     session_ref_time = int(forming_candle["time"]) if forming_candle else closed_bar_time
@@ -2410,7 +2504,7 @@ def compute_position_sizing(
 
     # Minim-SL / Structural Anti-Sweep Sizing (same USD risk with 2.0-3.2x ATR sweep-safe SL + 60/40 partial split)
     sniper = quant_report.get("sniper_execution_plan") or {}
-    struct_entry = float(sniper.get("preferred_limit_entry") or entry)
+    struct_entry = float(sniper.get("entry_price_active") or sniper.get("preferred_limit_entry") or entry)
     struct_sl = float(sniper.get("structural_stop_loss") or sl_price)
     struct_sl_dist = abs(struct_entry - struct_sl)
     if struct_sl_dist <= 1e-9:
@@ -2422,7 +2516,10 @@ def compute_position_sizing(
         else position_units
     )
     struct_lots = struct_units / contract_size
-    struct_tp_target = struct_entry + direction_mult * float(risk_reward) * struct_sl_dist
+    struct_tp_target = float(
+        sniper.get("tp_max_math")
+        or (struct_entry + direction_mult * float(risk_reward) * struct_sl_dist)
+    )
 
     # Half-Kelly from walk-forward backtest (uses empirical payoff_ratio for minim_sl, or risk_reward for classic_rr)
     full_kelly_pct: float | None = None
@@ -2511,22 +2608,32 @@ def compute_position_sizing(
         "effective_leverage": _safe_round(effective_leverage, 2),
         "structural_sizing": {
             "order_type": sniper.get("order_type", "LIMIT_PULLBACK"),
+            "recommended_entry_mode": sniper.get("recommended_entry_mode", "LIMIT_PULLBACK"),
+            "entry_price_active": _safe_round(struct_entry, price_dec),
             "sniper_entry_zone_low": sniper.get("entry_zone_low"),
             "sniper_entry_zone_high": sniper.get("entry_zone_high"),
-            "preferred_limit_entry": _safe_round(struct_entry, price_dec),
+            "preferred_limit_entry": sniper.get("preferred_limit_entry", _safe_round(struct_entry, price_dec)),
             "structural_stop_loss": _safe_round(struct_sl, price_dec),
             "structural_stop_distance": _safe_round(struct_sl_dist, price_dec + 1),
             "structural_sl_source": sniper.get("structural_sl_source", "MINIM_SL_ANTISWEEP"),
-            "tp1_safe_1_1r": sniper.get("tp1_safe_1_1r"),
+            "tp1_safe_1_1r": sniper.get("tp1_math", sniper.get("tp1_safe_1_1r")),
+            "tp1_math": sniper.get("tp1_math", sniper.get("tp1_safe_1_1r")),
+            "tp1_r_multiple": sniper.get("tp1_r_multiple"),
             "tp1_scale_out_lots_60pct": _safe_round(struct_lots * 0.60, 4),
             "break_even_stop_after_tp1": sniper.get("break_even_stop_after_tp1"),
-            "tp2_runner_2_0r": sniper.get("take_profit_2r"),
+            "tp2_runner_2_0r": sniper.get("tp2_math", sniper.get("take_profit_2r")),
+            "tp2_math": sniper.get("tp2_math", sniper.get("take_profit_2r")),
+            "tp2_r_multiple": sniper.get("tp2_r_multiple"),
             "tp2_runner_lots_40pct": _safe_round(struct_lots * 0.40, 4),
+            "tp_max_math": sniper.get("tp_max_math", sniper.get("take_profit_3r")),
+            "tp_max_r_multiple": sniper.get("tp_max_r_multiple"),
             "take_profit_target": _safe_round(struct_tp_target, price_dec),
             "structural_position_units": _safe_round(struct_units, 4),
             "structural_standard_lots": _safe_round(struct_lots, 4),
             "recommended_structural_lots": _safe_round(struct_lots * rec_scale, 4),
             "monte_carlo_prob_hit_tp1_pct": mc_summary.get("prob_hit_tp1_pct"),
+            "monte_carlo_prob_hit_tp2_pct": mc_summary.get("prob_hit_tp2_pct"),
+            "monte_carlo_prob_hit_tp_max_pct": mc_summary.get("prob_hit_tp_max_pct"),
             "monte_carlo_prob_full_sl_pct": mc_summary.get("prob_full_sl_pct"),
             "monte_carlo_expected_value_r": mc_summary.get("expected_value_r"),
         },
