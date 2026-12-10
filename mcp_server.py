@@ -81,7 +81,13 @@ async def get_multi_market_overview() -> dict[str, Any]:
 async def get_quant_analysis(
     symbol: str = "XAUUSD", timeframe: str = "H1", count: int = 300
 ) -> dict[str, Any]:
-    """Run the 60-formula institutional quantitative engine with regime-adaptive scoring, confidence_pct, top drivers, market structure (5-bar swings, BOS, CHoCH, active FVG, S/R ATR distances), and ATR risk plan.
+    """Run the 60-formula Quant Bot v3 (Anti-Trap & Sniper Swing) engine STRICTLY on CLOSED candles.
+
+    Includes regime-adaptive scoring, confidence_pct, trade_gate (NO_TRADE_VOLATILITY_SHOCK / WAIT_PULLBACK / CLEAR),
+    candle_confirmation (unclosed forming bar excluded), session_context, sniper_execution_plan (pullback limit entry_zone
+    + structural_stop_loss with anti-sweep buffer), and market_structure (5-bar swings, BOS, CHoCH, active FVG).
+    AI EXECUTION RULE: Obey trade_gate.status and candle_confirmation.rule — NEVER recommend market entry when
+    allow_market_entry is false or on an unclosed forming candle.
 
     Supported symbols: XAUUSD, EURUSD, GBPUSD, USDJPY, BTCUSD.
     Supported timeframes: M1, M5, M15, H1, H4, D1.
@@ -103,7 +109,11 @@ async def get_quant_analysis(
 
 @mcp.tool()
 async def get_multi_timeframe_analysis(symbol: str = "XAUUSD") -> dict[str, Any]:
-    """Run 60-formula regime-adaptive quantitative confluence across M15, H1, H4, and D1 for a Spot symbol."""
+    """Run 60-formula Quant Bot v3 confluence across M15, H1, H4, and D1 with strict closed-candle htf_swing_gate.
+
+    AI EXECUTION RULE: If htf_swing_gate.allow_swing_trade is false (e.g. NO_TRADE_HTF_NO_DIRECTION,
+    NO_TRADE_HTF_VOLATILITY_SHOCK, or WAIT_COUNTER_TREND_TO_H4), advise NO-TRADE / WAIT.
+    """
     try:
         return await market_service.get_multi_timeframe_analysis(symbol=symbol)
     except ValueError as exc:
@@ -118,11 +128,14 @@ async def backtest_quant_strategy(
     timeframe: str = "H1",
     lookback: int = 500,
     risk_reward: float = 2.0,
+    use_anti_chase_filter: bool = True,
 ) -> dict[str, Any]:
-    """Run a no-lookahead walk-forward historical backtest of the 60-formula regime-adaptive quant bot (SL = 1.5*ATR, TP = risk_reward*SL).
+    """Run a no-lookahead walk-forward historical backtest of the 60-formula Quant Bot v3 engine (SL = 1.5*ATR, TP = risk_reward*SL).
 
-    Returns total_trades, win_rate_pct, profit_factor, expectancy_r, max_drawdown_pct, sharpe_ratio, and last 5 closed trades.
-    Lookback range: 100 to 2000 candles. risk_reward range: 0.2 to 10.0.
+    When use_anti_chase_filter=True (default), Volatility Shock and Anti-Chase exhaustion bars are skipped identically to live trading.
+    Returns total_trades, win_rate_pct, profit_factor, expectancy_r, max_consecutive_losses, max_drawdown_pct, sharpe_ratio,
+    filter_stats, sample_size_warning, and last 5 closed trades.
+    Lookback range: 100 to 2000 candles (prefer 1500-2000 for statistical significance). risk_reward range: 0.2 to 10.0.
     """
     if lookback < 100 or lookback > 2000:
         raise ToolError(
@@ -138,6 +151,7 @@ async def backtest_quant_strategy(
             timeframe=timeframe,
             lookback=lookback,
             risk_reward=risk_reward,
+            use_anti_chase_filter=use_anti_chase_filter,
         )
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
@@ -153,9 +167,11 @@ async def calculate_position_size(
     timeframe: str = "H1",
     risk_reward: float = 3.0,
     lookback: int = 500,
+    use_anti_chase_filter: bool = True,
 ) -> dict[str, Any]:
-    """Calculate institutional ATR-based stop loss, exact lot/unit sizing, R:R ratios, and Half-Kelly risk recommendation from walk-forward backtest edge using matching risk_reward and lookback.
+    """Calculate institutional ATR & structural anti-sweep stop loss, exact lot/unit sizing, R:R ratios, trade_gate status, and Half-Kelly risk recommendation from matching walk-forward backtest edge.
 
+    Returns both standard ATR sizing and structural_sizing (sniper pullback limit entry + swing SL with 0.4*ATR anti-sweep buffer).
     account_balance must be > 0 (USD). risk_pct: 0.01..25.0. risk_reward: 0.2..10.0 (default 3.0). lookback: 100..2000 (default 500).
     """
     if account_balance <= 0:
@@ -178,6 +194,7 @@ async def calculate_position_size(
             timeframe=timeframe,
             risk_reward=risk_reward,
             lookback=lookback,
+            use_anti_chase_filter=use_anti_chase_filter,
         )
     except ValueError as exc:
         raise ToolError(str(exc)) from exc

@@ -586,6 +586,129 @@ def test_walk_forward_backtest_and_position_sizing() -> None:
     )
     assert ps_jpy["standard_lots"] > 0
     assert ps_jpy["notional_value_usd"] > 0
+    assert "structural_sizing" in ps_jpy
+    assert ps_jpy["structural_sizing"]["structural_standard_lots"] > 0
+
+
+def test_v3_anti_chase_volatility_shock_and_sniper_plan() -> None:
+    from quant_engine import (
+        compute_position_sizing,
+        compute_quant_analysis,
+        run_walk_forward_backtest,
+    )
+
+    # 1. Post-FOMC Volatility Shock (+$130 spike candle) -> must trigger NO_TRADE_VOLATILITY_SHOCK
+    base_bars = _make_synthetic_candles(
+        n=260, start_price=3700.0, trend_per_bar=0.15, amp=4.0, period=18.0
+    )
+    last_bar = base_bars[-1]
+    shock_bar = {
+        "time": last_bar["time"] + 3600,
+        "open": last_bar["close"],
+        "high": last_bar["close"] + 135.0,
+        "low": last_bar["close"] - 2.0,
+        "close": last_bar["close"] + 132.0,
+        "volume": 0.0,
+    }
+    shock_rep = compute_quant_analysis("XAUUSD", "H1", base_bars + [shock_bar], decimals=2)
+    assert shock_rep["engine_version"] == "quant_bot_v3_anti_trap"
+    assert shock_rep["trade_gate"]["status"] == "NO_TRADE_VOLATILITY_SHOCK"
+    assert shock_rep["trade_gate"]["allow_market_entry"] is False
+    assert shock_rep["signal"] == "NO_TRADE (VOLATILITY_SHOCK)"
+    assert shock_rep["sniper_execution_plan"]["order_type"] == "NO_ORDER"
+
+    ps_shock = compute_position_sizing(
+        "XAUUSD", account_balance=10000.0, risk_pct=1.0, quant_report=shock_rep, decimals=2
+    )
+    assert ps_shock["trade_gate_status"] == "NO_TRADE_VOLATILITY_SHOCK"
+    assert ps_shock["allow_market_entry"] is False
+    assert ps_shock["kelly_sizing"]["recommended_risk_pct"] == 0.0
+
+    # 2. Extended 4-bar bullish surge (~2.4x ATR, below 3.2x shock) -> must trigger WAIT_PULLBACK
+    ext_bars = _make_synthetic_candles(
+        n=260, start_price=3700.0, trend_per_bar=0.10, amp=5.0, period=18.0
+    )
+    prev_c = ext_bars[-1]["close"]
+    prev_t = ext_bars[-1]["time"]
+    for step in range(1, 5):
+        o = prev_c
+        c = o + 5.5
+        ext_bars.append(
+            {
+                "time": prev_t + step * 3600,
+                "open": o,
+                "high": c + 1.5,
+                "low": o - 1.0,
+                "close": c,
+                "volume": 0.0,
+            }
+        )
+        prev_c = c
+    ext_rep = compute_quant_analysis("XAUUSD", "H1", ext_bars, decimals=2)
+    assert ext_rep["trade_gate"]["status"] == "WAIT_PULLBACK"
+    assert ext_rep["trade_gate"]["allow_market_entry"] is False
+    assert ext_rep["signal"] == "WAIT_PULLBACK (BULLISH)"
+    sniper = ext_rep["sniper_execution_plan"]
+    assert sniper["order_type"] == "LIMIT_PULLBACK"
+    assert sniper["preferred_limit_entry"] <= ext_rep["closed_bar_close"]
+    assert sniper["structural_stop_loss"] < sniper["preferred_limit_entry"]
+    assert sniper["take_profit_3r"] > sniper["preferred_limit_entry"]
+
+    # 3. Strict closed-candle exclusion & forming-bar divergence detection
+    now_bucket = (int(time.time()) // 3600) * 3600
+    closed_series = _make_synthetic_candles(
+        n=120,
+        start_price=3750.0,
+        trend_per_bar=0.4,
+        amp=3.0,
+        base_ts=now_bucket - 120 * 3600,
+        step_sec=3600,
+    )
+    forming = {
+        "time": now_bucket,
+        "open": closed_series[-1]["close"],
+        "high": closed_series[-1]["close"] + 1.0,
+        "low": closed_series[-1]["close"] - 18.0,
+        "close": closed_series[-1]["close"] - 15.0,
+        "volume": 0.0,
+    }
+    split_closed, split_forming, prog, rem = MarketDataService._split_forming_candle(
+        closed_series + [forming], timeframe="H1", market_closed=False
+    )
+    assert len(split_closed) == len(closed_series)
+    assert split_forming is not None and split_forming["time"] == now_bucket
+    assert prog is not None and 0.0 <= prog <= 100.0
+    assert rem is not None and rem >= 0
+
+    closed_rep = compute_quant_analysis(
+        "XAUUSD",
+        "H1",
+        split_closed,
+        decimals=2,
+        forming_candle=split_forming,
+        bar_progress_pct=prog,
+        seconds_until_bar_close=rem,
+    )
+    assert closed_rep["candle_confirmation"]["evaluation_mode"] == "STRICT_CLOSED_CANDLE"
+    assert closed_rep["candle_confirmation"]["forming_bar_excluded"] is True
+    assert closed_rep["candle_confirmation"]["forming_diverges_from_signal"] is True
+    assert closed_rep["session_context"]["session"] in {
+        "ASIA_TOKYO",
+        "LONDON",
+        "LONDON_NY_OVERLAP",
+        "NEW_YORK_PM",
+        "ROLLOVER_TRANSITION",
+    }
+
+    # 4. Walk-forward backtest exposes v3 filter stats, max_consecutive_losses, and sample warning
+    bt_v3 = run_walk_forward_backtest(
+        "XAUUSD", "H1", base_bars + [shock_bar], risk_reward=3.0, decimals=2, use_anti_chase_filter=True
+    )
+    assert bt_v3["engine_version"] == "quant_bot_v3_anti_trap"
+    assert bt_v3["rules"]["use_anti_chase_filter"] is True
+    assert "blocked_volatility_shock" in bt_v3["filter_stats"]
+    assert "blocked_anti_chase" in bt_v3["filter_stats"]
+    assert "max_consecutive_losses" in bt_v3
 
 
 def test_cross_market_correlation_and_usd_divergence() -> None:
@@ -918,17 +1041,36 @@ async def test_fastmcp_streamable_http_end_to_end() -> None:
             assert len(quant_data["formulas"]) == 60
             assert 0.0 <= quant_data["confidence_pct"] <= 100.0
             assert quant_data["regime_mode"] in {"TRENDING", "MEAN_REVERTING", "BALANCED"}
+            assert quant_data["engine_version"] == "quant_bot_v3_anti_trap"
+            assert "trade_gate" in quant_data
+            assert "candle_confirmation" in quant_data
+            assert quant_data["candle_confirmation"]["evaluation_mode"] == "STRICT_CLOSED_CANDLE"
+            assert "sniper_execution_plan" in quant_data
+            assert "session_context" in quant_data
             assert "market_structure" in quant_data
             assert quant_data["has_volume"] is True
             assert quant_data["volume_type"] == "real"
 
-            # New MCP tool: backtest_quant_strategy
+            # MCP tool: get_multi_timeframe_analysis (v3 htf_swing_gate)
+            mtf_res = await mcp_client.call_tool(
+                "get_multi_timeframe_analysis", {"symbol": "BTCUSD"}
+            )
+            mtf_data = json.loads(mtf_res.content[0].text)
+            assert mtf_data["engine_version"] == "quant_bot_v3_anti_trap"
+            assert "htf_swing_gate" in mtf_data
+            assert "allow_swing_trade" in mtf_data["htf_swing_gate"]
+
+            # New MCP tool: backtest_quant_strategy (v3 anti-chase filter)
             bt_res = await mcp_client.call_tool(
                 "backtest_quant_strategy",
                 {"symbol": "BTCUSD", "timeframe": "H1", "lookback": 350, "risk_reward": 3.0},
             )
             bt_data = json.loads(bt_res.content[0].text)
             assert bt_data["symbol"] == "BTCUSD"
+            assert bt_data["engine_version"] == "quant_bot_v3_anti_trap"
+            assert bt_data["rules"]["use_anti_chase_filter"] is True
+            assert "filter_stats" in bt_data
+            assert "max_consecutive_losses" in bt_data
             assert "win_rate_pct" in bt_data
             assert "profit_factor" in bt_data
             assert "expectancy_r" in bt_data
@@ -947,6 +1089,10 @@ async def test_fastmcp_streamable_http_end_to_end() -> None:
             )
             ps_data = json.loads(ps_res.content[0].text)
             assert ps_data["symbol"] == "BTCUSD"
+            assert ps_data["engine_version"] == "quant_bot_v3_anti_trap"
+            assert "trade_gate_status" in ps_data
+            assert "structural_sizing" in ps_data
+            assert ps_data["structural_sizing"]["structural_standard_lots"] > 0
             assert ps_data["risk_amount_usd"] == 100.0
             assert ps_data["position_units"] > 0
             assert ps_data["rr_ratio_target"] == 3.0

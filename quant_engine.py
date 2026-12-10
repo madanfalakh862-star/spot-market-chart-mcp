@@ -7,6 +7,7 @@ milliseconds with minimal memory footprint (<120 MB RAM) on lightweight cloud co
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import math
 from typing import Any
 
@@ -908,13 +909,307 @@ def compute_market_structure(
     }
 
 
+def _evaluate_trade_gate(
+    highs: list[float],
+    lows: list[float],
+    closes: list[float],
+    idx: int,
+    atr14: float | None,
+    atr50: float | None,
+    ema21: float | None,
+    rsi14: float | None,
+    zscore20: float | None,
+    composite_score: float,
+    confidence_pct: float,
+    raw_signal: str,
+) -> dict[str, Any]:
+    """Causal Anti-Chase / Exhaustion & Volatility Shock gate (Quant Bot v3).
+
+    Prevents market-chasing after parabolic news spikes (e.g. FOMC/CPI) and flags
+    abnormal volatility regimes where tight ATR stops are routinely swept.
+    """
+    atr_safe = atr14 if (atr14 is not None and atr14 > 0) else max(closes[idx] * 0.002, 1e-6)
+    last_range_atr = (highs[idx] - lows[idx]) / atr_safe
+
+    imp3 = ((closes[idx] - closes[idx - 3]) / atr_safe) if idx >= 3 else 0.0
+    imp4 = ((closes[idx] - closes[idx - 4]) / atr_safe) if idx >= 4 else imp3
+    impulse_atr = imp4 if abs(imp4) >= abs(imp3) else imp3
+
+    vol_shock_ratio = (
+        (atr_safe / atr50) if (atr50 is not None and atr50 > 1e-9) else 1.0
+    )
+    dist_ema21_atr = (
+        ((closes[idx] - ema21) / atr_safe) if ema21 is not None else 0.0
+    )
+
+    reasons: list[str] = []
+    # Priority 1: Volatility Shock / Parabolic News Climax -> NO_TRADE
+    is_vol_shock = False
+    if last_range_atr >= 2.5:
+        is_vol_shock = True
+        reasons.append(f"Last closed bar range is {last_range_atr:.2f}x ATR (>=2.5x shock threshold)")
+    if vol_shock_ratio >= 1.75:
+        is_vol_shock = True
+        reasons.append(f"ATR14/ATR50 volatility expansion ratio is {vol_shock_ratio:.2f}x (>=1.75x shock)")
+    if abs(impulse_atr) >= 3.2:
+        is_vol_shock = True
+        reasons.append(f"3-4 bar parabolic impulse is {impulse_atr:+.2f}x ATR (>=3.2x climax)")
+
+    if is_vol_shock:
+        return {
+            "status": "NO_TRADE_VOLATILITY_SHOCK",
+            "allow_market_entry": False,
+            "effective_signal": "NO_TRADE (VOLATILITY_SHOCK)",
+            "raw_signal": raw_signal,
+            "impulse_3_4_bar_atr": _safe_round(impulse_atr, 2),
+            "last_bar_range_atr": _safe_round(last_range_atr, 2),
+            "vol_shock_ratio": _safe_round(vol_shock_ratio, 2),
+            "dist_ema21_atr": _safe_round(dist_ema21_atr, 2),
+            "reasons": reasons,
+            "action_guidance": "Stand aside until volatility normalizes (<1.5x ATR bars); do not chase post-news spikes.",
+        }
+
+    # Priority 2: Anti-Chase / Overextension -> WAIT_PULLBACK
+    is_bull_dir = composite_score >= 15.0
+    is_bear_dir = composite_score <= -15.0
+    chase_reasons: list[str] = []
+    if is_bull_dir:
+        if impulse_atr >= 2.0:
+            chase_reasons.append(f"Bullish 3-4 bar surge +{impulse_atr:.2f}x ATR (>=2.0x)")
+        if dist_ema21_atr >= 1.8:
+            chase_reasons.append(f"Price extended +{dist_ema21_atr:.2f}x ATR above EMA21 (>=1.8x)")
+        if (zscore20 is not None and zscore20 >= 2.0) and (rsi14 is not None and rsi14 >= 72.0):
+            chase_reasons.append(f"Climax overbought (Z-Score {zscore20:.2f}, RSI {rsi14:.1f})")
+    elif is_bear_dir:
+        if impulse_atr <= -2.0:
+            chase_reasons.append(f"Bearish 3-4 bar drop {impulse_atr:.2f}x ATR (<=-2.0x)")
+        if dist_ema21_atr <= -1.8:
+            chase_reasons.append(f"Price extended {dist_ema21_atr:.2f}x ATR below EMA21 (<=-1.8x)")
+        if (zscore20 is not None and zscore20 <= -2.0) and (rsi14 is not None and rsi14 <= 28.0):
+            chase_reasons.append(f"Climax oversold (Z-Score {zscore20:.2f}, RSI {rsi14:.1f})")
+
+    if chase_reasons:
+        dir_label = "BULLISH" if is_bull_dir else "BEARISH"
+        return {
+            "status": "WAIT_PULLBACK",
+            "allow_market_entry": False,
+            "effective_signal": f"WAIT_PULLBACK ({dir_label})",
+            "raw_signal": raw_signal,
+            "impulse_3_4_bar_atr": _safe_round(impulse_atr, 2),
+            "last_bar_range_atr": _safe_round(last_range_atr, 2),
+            "vol_shock_ratio": _safe_round(vol_shock_ratio, 2),
+            "dist_ema21_atr": _safe_round(dist_ema21_atr, 2),
+            "reasons": chase_reasons,
+            "action_guidance": "Do NOT enter at market; wait for a pullback into sniper_execution_plan.entry_zone on a closed candle.",
+        }
+
+    # Priority 3: Low Conviction / Neutral Chop -> NO_TRADE_LOW_CONVICTION
+    if abs(composite_score) < 15.0 or confidence_pct < 25.0:
+        return {
+            "status": "NO_TRADE_LOW_CONVICTION",
+            "allow_market_entry": False,
+            "effective_signal": "NEUTRAL",
+            "raw_signal": raw_signal,
+            "impulse_3_4_bar_atr": _safe_round(impulse_atr, 2),
+            "last_bar_range_atr": _safe_round(last_range_atr, 2),
+            "vol_shock_ratio": _safe_round(vol_shock_ratio, 2),
+            "dist_ema21_atr": _safe_round(dist_ema21_atr, 2),
+            "reasons": [
+                f"Low directional conviction (score {composite_score:+.1f}, confidence {confidence_pct:.1f}%)"
+            ],
+            "action_guidance": "No valid edge; stay flat until directional alignment and confidence >= 25%.",
+        }
+
+    return {
+        "status": "CLEAR",
+        "allow_market_entry": True,
+        "effective_signal": raw_signal,
+        "raw_signal": raw_signal,
+        "impulse_3_4_bar_atr": _safe_round(impulse_atr, 2),
+        "last_bar_range_atr": _safe_round(last_range_atr, 2),
+        "vol_shock_ratio": _safe_round(vol_shock_ratio, 2),
+        "dist_ema21_atr": _safe_round(dist_ema21_atr, 2),
+        "reasons": ["Closed-bar momentum, distance to EMA21, and volatility within normal institutional bounds."],
+        "action_guidance": "Gate CLEAR on closed bar; prefer limit fill near sniper_execution_plan.entry_zone with structural_stop_loss.",
+    }
+
+
+def _build_sniper_execution_plan(
+    timeframe: str,
+    bias: str,
+    last_close: float,
+    highs: list[float],
+    lows: list[float],
+    ema21: float | None,
+    atr_safe: float,
+    market_structure: dict[str, Any],
+    price_dec: int,
+    trade_gate_status: str,
+) -> dict[str, Any]:
+    """Build objective Sniper Pullback Entry Zone + Structural Anti-Sweep Stop Loss."""
+    recent_w = min(12, len(highs))
+    imp_high = max(highs[-recent_w:])
+    imp_low = min(lows[-recent_w:])
+    imp_mid = (imp_high + imp_low) / 2.0
+
+    is_long = bias == "LONG"
+    anchor_sources: list[tuple[float, str]] = []
+
+    if is_long:
+        if ema21 is not None and (last_close - 3.0 * atr_safe) <= ema21 <= last_close:
+            anchor_sources.append((ema21, "EMA21"))
+        bull_fvg = market_structure.get("nearest_bullish_fvg")
+        if isinstance(bull_fvg, dict) and float(bull_fvg["high"]) <= last_close:
+            fvg_mid = (float(bull_fvg["low"]) + float(bull_fvg["high"])) / 2.0
+            if (last_close - fvg_mid) <= 3.5 * atr_safe:
+                anchor_sources.append((fvg_mid, "ACTIVE_BULLISH_FVG"))
+        if (last_close - 3.0 * atr_safe) <= imp_mid < last_close:
+            anchor_sources.append((imp_mid, "IMPULSE_50PCT_FIB"))
+
+        if anchor_sources:
+            anchor, anchor_label = min(anchor_sources, key=lambda x: abs(last_close - x[0]))
+        else:
+            anchor = last_close - 0.60 * atr_safe
+            anchor_label = "ATR_PULLBACK_0.6"
+
+        zone_high = min(last_close, anchor + 0.25 * atr_safe)
+        zone_low = anchor - 0.25 * atr_safe
+        preferred_entry = (zone_low + zone_high) / 2.0
+
+        # Structural SL behind nearest confirmed swing low below preferred_entry + 0.4*ATR anti-sweep buffer
+        swing_lows = [
+            float(s["price"])
+            for s in (market_structure.get("recent_swing_lows") or [])
+            if float(s["price"]) < preferred_entry
+        ]
+        if swing_lows:
+            nearest_sl_swing = max(swing_lows)
+            raw_sl = nearest_sl_swing - 0.40 * atr_safe
+            sl_source = "SWING_LOW_PLUS_0.4_ATR_BUFFER"
+        else:
+            raw_sl = preferred_entry - 1.80 * atr_safe
+            sl_source = "FALLBACK_1.8_ATR"
+
+        sl_dist = max(1.20 * atr_safe, min(3.00 * atr_safe, preferred_entry - raw_sl))
+        structural_sl = preferred_entry - sl_dist
+        tp_2r = preferred_entry + 2.0 * sl_dist
+        tp_3r = preferred_entry + 3.0 * sl_dist
+        invalidation = f"Cancel LONG setup if {timeframe} candle closes below {_safe_round(structural_sl, price_dec)}"
+    else:
+        if ema21 is not None and last_close <= ema21 <= (last_close + 3.0 * atr_safe):
+            anchor_sources.append((ema21, "EMA21"))
+        bear_fvg = market_structure.get("nearest_bearish_fvg")
+        if isinstance(bear_fvg, dict) and float(bear_fvg["low"]) >= last_close:
+            fvg_mid = (float(bear_fvg["low"]) + float(bear_fvg["high"])) / 2.0
+            if (fvg_mid - last_close) <= 3.5 * atr_safe:
+                anchor_sources.append((fvg_mid, "ACTIVE_BEARISH_FVG"))
+        if last_close < imp_mid <= (last_close + 3.0 * atr_safe):
+            anchor_sources.append((imp_mid, "IMPULSE_50PCT_FIB"))
+
+        if anchor_sources:
+            anchor, anchor_label = min(anchor_sources, key=lambda x: abs(x[0] - last_close))
+        else:
+            anchor = last_close + 0.60 * atr_safe
+            anchor_label = "ATR_PULLBACK_0.6"
+
+        zone_low = max(last_close, anchor - 0.25 * atr_safe)
+        zone_high = anchor + 0.25 * atr_safe
+        preferred_entry = (zone_low + zone_high) / 2.0
+
+        swing_highs = [
+            float(s["price"])
+            for s in (market_structure.get("recent_swing_highs") or [])
+            if float(s["price"]) > preferred_entry
+        ]
+        if swing_highs:
+            nearest_sh_swing = min(swing_highs)
+            raw_sl = nearest_sh_swing + 0.40 * atr_safe
+            sl_source = "SWING_HIGH_PLUS_0.4_ATR_BUFFER"
+        else:
+            raw_sl = preferred_entry + 1.80 * atr_safe
+            sl_source = "FALLBACK_1.8_ATR"
+
+        sl_dist = max(1.20 * atr_safe, min(3.00 * atr_safe, raw_sl - preferred_entry))
+        structural_sl = preferred_entry + sl_dist
+        tp_2r = preferred_entry - 2.0 * sl_dist
+        tp_3r = preferred_entry - 3.0 * sl_dist
+        invalidation = f"Cancel SHORT setup if {timeframe} candle closes above {_safe_round(structural_sl, price_dec)}"
+
+    return {
+        "order_type": "NO_ORDER" if trade_gate_status.startswith("NO_TRADE") else "LIMIT_PULLBACK",
+        "bias": bias,
+        "anchor_source": anchor_label,
+        "entry_zone_low": _safe_round(zone_low, price_dec),
+        "entry_zone_high": _safe_round(zone_high, price_dec),
+        "preferred_limit_entry": _safe_round(preferred_entry, price_dec),
+        "structural_stop_loss": _safe_round(structural_sl, price_dec),
+        "structural_sl_distance": _safe_round(sl_dist, price_dec + 1),
+        "structural_sl_atr_mult": _safe_round(sl_dist / atr_safe, 2),
+        "structural_sl_source": sl_source,
+        "take_profit_2r": _safe_round(tp_2r, price_dec),
+        "take_profit_3r": _safe_round(tp_3r, price_dec),
+        "invalidation_rule": invalidation,
+    }
+
+
+def _classify_session_context(bar_time: int, symbol: str) -> dict[str, Any]:
+    """Classify current trading session in UTC for intraday swing liquidity guidance."""
+    utc_dt = datetime.fromtimestamp(int(bar_time), tz=timezone.utc)
+    hour = utc_dt.hour
+    sym = symbol.upper()
+    if sym == "BTCUSD":
+        return {
+            "session": "CRYPTO_24_7",
+            "utc_hour": hour,
+            "liquidity_quality": "HIGH",
+            "note": "BTCUSD trades 24/7; highest volatility typically occurs during US equity open (13:00-17:00 UTC).",
+        }
+    if 0 <= hour < 7:
+        return {
+            "session": "ASIA_TOKYO",
+            "utc_hour": hour,
+            "liquidity_quality": "MODERATE",
+            "note": "Asia/Tokyo session — elevated risk of post-NY profit-taking reversals & false breakouts on XAUUSD; prefer limit pullbacks.",
+        }
+    if 7 <= hour < 12:
+        return {
+            "session": "LONDON",
+            "utc_hour": hour,
+            "liquidity_quality": "HIGH",
+            "note": "London session — strong institutional liquidity and cleaner intraday swing structure.",
+        }
+    if 12 <= hour < 17:
+        return {
+            "session": "LONDON_NY_OVERLAP",
+            "utc_hour": hour,
+            "liquidity_quality": "PEAK",
+            "note": "London/NY overlap — peak liquidity & major US macro release window (CPI/NFP/FOMC); respect volatility_shock gate.",
+        }
+    if 17 <= hour < 21:
+        return {
+            "session": "NEW_YORK_PM",
+            "utc_hour": hour,
+            "liquidity_quality": "MODERATE",
+            "note": "New York afternoon — post-FOMC/late-session drift; avoid chasing extended intraday moves.",
+        }
+    return {
+        "session": "ROLLOVER_TRANSITION",
+        "utc_hour": hour,
+        "liquidity_quality": "LOW",
+        "note": "Daily NY rollover transition — thin liquidity / Spot Gold maintenance break; avoid fresh swing entries.",
+    }
+
+
 def compute_quant_analysis(
     symbol: str,
     timeframe: str,
     candles: list[dict[str, Any]],
     decimals: int = 2,
+    forming_candle: dict[str, Any] | None = None,
+    bar_progress_pct: float | None = None,
+    seconds_until_bar_close: int | None = None,
 ) -> dict[str, Any]:
-    """Compute all 60 quantitative formulas, regime-adaptive score, market structure, and ATR risk plan."""
+    """Compute all 60 quantitative formulas, regime-adaptive score, trade gate, sniper plan, and market structure."""
     if not candles or len(candles) < 20:
         raise ValueError(
             f"At least 20 candles are required for quantitative analysis (received {len(candles)})."
@@ -1025,6 +1320,8 @@ def compute_quant_analysis(
     trs = _true_ranges(highs, lows, closes)
     atr_s = _wilder_smooth(trs, 14)
     atr14 = atr_s[-1]
+    atr50_s = _wilder_smooth(trs, 50)
+    atr50 = atr50_s[-1] if atr50_s[-1] is not None else (sum(trs) / len(trs) if trs else atr14)
     atr_pct = (atr14 / last_close) * 100.0 if (atr14 is not None and last_close > 0) else None
     natr14 = atr_pct
 
@@ -1207,15 +1504,34 @@ def compute_quant_analysis(
         bars_count=n,
     )
     composite_score = adaptive["composite_score"]
-    verdict = adaptive["signal"]
+    raw_verdict = adaptive["signal"]
     regime = adaptive["regime"]
     regime_mode = adaptive["regime_mode"]
 
     # ATR-based Risk Plan
     atr_safe = atr14 if (atr14 and atr14 > 0) else (last_close * 0.002)
     direction_mult = 1.0 if composite_score >= 0 else -1.0
+    bias = "LONG" if composite_score >= 0 else "SHORT"
+
+    # Quant Bot v3 Trade Gate (Anti-Chase / Exhaustion + Volatility Shock)
+    trade_gate = _evaluate_trade_gate(
+        highs=highs,
+        lows=lows,
+        closes=closes,
+        idx=n - 1,
+        atr14=atr_safe,
+        atr50=atr50,
+        ema21=ema21,
+        rsi14=rsi14,
+        zscore20=zscore20,
+        composite_score=composite_score,
+        confidence_pct=float(adaptive["confidence_pct"]),
+        raw_signal=raw_verdict,
+    )
+    verdict = trade_gate["effective_signal"]
+
     risk_plan = {
-        "bias": "LONG" if composite_score >= 0 else "SHORT",
+        "bias": bias,
         "entry_reference": _safe_round(last_close, price_dec),
         "atr_14": _safe_round(atr_safe, price_dec + 1),
         "stop_loss_1_5_atr": _safe_round(last_close - direction_mult * 1.5 * atr_safe, price_dec),
@@ -1235,6 +1551,52 @@ def compute_quant_analysis(
         pivot_r1=pivot_r1,
         price_dec=price_dec,
     )
+
+    # Sniper Pullback Execution Plan & Structural Anti-Sweep SL
+    sniper_execution_plan = _build_sniper_execution_plan(
+        timeframe=timeframe,
+        bias=bias,
+        last_close=last_close,
+        highs=highs,
+        lows=lows,
+        ema21=ema21,
+        atr_safe=atr_safe,
+        market_structure=market_structure,
+        price_dec=price_dec,
+        trade_gate_status=trade_gate["status"],
+    )
+
+    # Session Context & Closed-Candle Confirmation Metadata
+    closed_bar_time = int(candles[-1]["time"])
+    session_ref_time = int(forming_candle["time"]) if forming_candle else closed_bar_time
+    session_context = _classify_session_context(session_ref_time, symbol)
+
+    live_ref_price = (
+        float(forming_candle["close"]) if forming_candle is not None else last_close
+    )
+    forming_diverges = False
+    forming_delta_atr = 0.0
+    if forming_candle is not None and atr_safe > 0:
+        forming_delta = live_ref_price - float(forming_candle["open"])
+        forming_delta_atr = forming_delta / atr_safe
+        if (bias == "LONG" and forming_delta_atr <= -0.5) or (
+            bias == "SHORT" and forming_delta_atr >= 0.5
+        ):
+            forming_diverges = True
+
+    candle_confirmation: dict[str, Any] = {
+        "evaluation_mode": "STRICT_CLOSED_CANDLE",
+        "closed_bar_time": closed_bar_time,
+        "closed_bar_close": _safe_round(last_close, price_dec),
+        "forming_bar_excluded": forming_candle is not None,
+        "forming_bar_time": int(forming_candle["time"]) if forming_candle is not None else None,
+        "forming_live_price": _safe_round(live_ref_price, price_dec),
+        "forming_bar_progress_pct": _safe_round(bar_progress_pct, 1) if bar_progress_pct is not None else None,
+        "seconds_until_bar_close": seconds_until_bar_close,
+        "forming_delta_atr": _safe_round(forming_delta_atr, 2) if forming_candle is not None else 0.0,
+        "forming_diverges_from_signal": forming_diverges,
+        "rule": "Official 60-formula signal is computed strictly on the last CLOSED candle; never enter early on an unclosed forming candle.",
+    }
 
     # Build exact 60 formula entries
     formulas: list[dict[str, Any]] = [
@@ -1311,14 +1673,20 @@ def compute_quant_analysis(
     neut_count = len(formulas) - bull_count - bear_count
 
     return {
+        "engine_version": "quant_bot_v3_anti_trap",
         "symbol": symbol,
         "timeframe": timeframe,
         "bars_analyzed": n,
-        "last_price": _safe_round(last_close, price_dec),
+        "last_price": _safe_round(live_ref_price, price_dec),
+        "closed_bar_close": _safe_round(last_close, price_dec),
         "formula_count": len(formulas),
         "composite_score": _safe_round(composite_score, 1),
         "confidence_pct": adaptive["confidence_pct"],
         "signal": verdict,
+        "raw_signal": raw_verdict,
+        "trade_gate": trade_gate,
+        "candle_confirmation": candle_confirmation,
+        "session_context": session_context,
         "regime": regime,
         "regime_mode": regime_mode,
         "top_bullish_drivers": adaptive["top_bullish_drivers"],
@@ -1329,6 +1697,7 @@ def compute_quant_analysis(
             "neutral_or_info": neut_count,
         },
         "risk_plan": risk_plan,
+        "sniper_execution_plan": sniper_execution_plan,
         "market_structure": market_structure,
         "formulas": formulas,
     }
@@ -1342,11 +1711,14 @@ def run_walk_forward_backtest(
     decimals: int = 2,
     entry_threshold: float = 25.0,
     atr_sl_mult: float = 1.5,
+    use_anti_chase_filter: bool = True,
 ) -> dict[str, Any]:
-    """No-lookahead bar-by-bar walk-forward simulation of the 60-formula regime-adaptive engine.
+    """No-lookahead bar-by-bar walk-forward simulation of the 60-formula regime-adaptive v3 engine.
 
-    Signal is computed strictly using data up to bar `i`; entries execute at bar `i+1` open
+    Signal is computed strictly using closed data up to bar `i`; entries execute at bar `i+1` open
     with SL = `atr_sl_mult * ATR(14)[i]` and TP = `risk_reward * SL_distance`.
+    When `use_anti_chase_filter=True`, entries during Volatility Shock or Anti-Chase exhaustion
+    are skipped identically to live `get_quant_analysis`.
     """
     n = len(candles)
     if n < 80:
@@ -1392,6 +1764,7 @@ def run_walk_forward_backtest(
 
     trs = _true_ranges(highs, lows, closes)
     atr14_s = _wilder_smooth(trs, 14)
+    atr50_s = _wilder_smooth(trs, 50)
     adx14_s, pdi14_s, mdi14_s = _adx_di_series(highs, lows, closes, 14)
     _, st_bias_s = _supertrend_series(highs, lows, closes, period=10, mult=3.0)
 
@@ -1409,6 +1782,8 @@ def run_walk_forward_backtest(
     closed_trades: list[dict[str, Any]] = []
     open_pos: dict[str, Any] | None = None
     last_hurst: float | None = None
+    blocked_vol_shock = 0
+    blocked_anti_chase = 0
 
     for i in range(warmup, n - 1):
         # 1. Manage active position on bar `i`
@@ -1539,6 +1914,28 @@ def run_walk_forward_backtest(
         if abs(comp) < entry_threshold:
             continue
 
+        if use_anti_chase_filter:
+            gate = _evaluate_trade_gate(
+                highs=highs,
+                lows=lows,
+                closes=closes,
+                idx=i,
+                atr14=atr_val,
+                atr50=atr50_s[i],
+                ema21=ema21_s[i],
+                rsi14=rsi14_s[i],
+                zscore20=z20,
+                composite_score=comp,
+                confidence_pct=float(scored["confidence_pct"]),
+                raw_signal=scored["signal"],
+            )
+            if not gate["allow_market_entry"]:
+                if gate["status"] == "NO_TRADE_VOLATILITY_SHOCK":
+                    blocked_vol_shock += 1
+                elif gate["status"] == "WAIT_PULLBACK":
+                    blocked_anti_chase += 1
+                continue
+
         entry_p = opens[i + 1]
         sl_dist = atr_sl_mult * atr_val
         if sl_dist <= 0:
@@ -1570,6 +1967,16 @@ def run_walk_forward_backtest(
     wins = sum(1 for t in closed_trades if t["result"] == "WIN")
     losses = total_trades - wins
     win_rate_pct = (wins / total_trades) * 100.0 if total_trades > 0 else 0.0
+
+    max_consec_losses = 0
+    cur_consec_losses = 0
+    for t in closed_trades:
+        if t["result"] == "LOSS":
+            cur_consec_losses += 1
+            if cur_consec_losses > max_consec_losses:
+                max_consec_losses = cur_consec_losses
+        else:
+            cur_consec_losses = 0
 
     r_list = [float(t["r_multiple"]) for t in closed_trades]
     gross_profit_r = sum(r for r in r_list if r > 0)
@@ -1606,7 +2013,14 @@ def run_walk_forward_backtest(
     else:
         sharpe_ratio = 0.0
 
+    sample_warning = (
+        f"Low statistical sample ({total_trades} trades < 20); use lookback=1500-2000 for stronger validation."
+        if total_trades < 20
+        else None
+    )
+
     return {
+        "engine_version": "quant_bot_v3_anti_trap",
         "symbol": symbol,
         "timeframe": timeframe,
         "bars_total": n,
@@ -1616,7 +2030,12 @@ def run_walk_forward_backtest(
             "entry_score_threshold": entry_threshold,
             "stop_loss_atr_mult": atr_sl_mult,
             "risk_reward": risk_reward,
+            "use_anti_chase_filter": use_anti_chase_filter,
             "execution": "no_lookahead_next_bar_open",
+        },
+        "filter_stats": {
+            "blocked_volatility_shock": blocked_vol_shock,
+            "blocked_anti_chase": blocked_anti_chase,
         },
         "total_trades": total_trades,
         "wins": wins,
@@ -1624,9 +2043,11 @@ def run_walk_forward_backtest(
         "win_rate_pct": _safe_round(win_rate_pct, 2),
         "profit_factor": _safe_round(profit_factor, 2),
         "expectancy_r": _safe_round(expectancy_r, 3),
+        "max_consecutive_losses": max_consec_losses,
         "cumulative_return_pct_1pct_risk": _safe_round((equity - 1.0) * 100.0, 2),
         "max_drawdown_pct": _safe_round(max_dd * 100.0, 2),
         "sharpe_ratio": _safe_round(sharpe_ratio, 2),
+        "sample_size_warning": sample_warning,
         "has_open_position_at_end": open_pos is not None,
         "recent_trades": closed_trades[-5:],
     }
@@ -1641,7 +2062,7 @@ def compute_position_sizing(
     decimals: int = 2,
     risk_reward: float = 3.0,
 ) -> dict[str, Any]:
-    """Compute institutional ATR-based stop loss, exact lot/unit sizing, R:R, and Half-Kelly."""
+    """Compute institutional ATR & structural anti-sweep stop loss, exact lot/unit sizing, R:R, and Half-Kelly."""
     if account_balance <= 0:
         raise ValueError("account_balance must be greater than 0.")
     if risk_pct <= 0 or risk_pct > 25.0:
@@ -1685,6 +2106,22 @@ def compute_position_sizing(
     notional_usd = position_units * (1.0 if spec["quote_currency"] == "JPY" else entry)
     effective_leverage = notional_usd / account_balance if account_balance > 0 else 0.0
 
+    # Sniper / Structural Anti-Sweep Sizing (same USD risk with wider sweep-safe structural SL)
+    sniper = quant_report.get("sniper_execution_plan") or {}
+    struct_entry = float(sniper.get("preferred_limit_entry") or entry)
+    struct_sl = float(sniper.get("structural_stop_loss") or sl_price)
+    struct_sl_dist = abs(struct_entry - struct_sl)
+    if struct_sl_dist <= 1e-9:
+        struct_sl_dist = sl_dist
+    struct_quote_to_usd = (1.0 / struct_entry) if spec["quote_currency"] == "JPY" else 1.0
+    struct_units = (
+        risk_amount_usd / (struct_sl_dist * struct_quote_to_usd)
+        if (struct_sl_dist * struct_quote_to_usd) > 0
+        else position_units
+    )
+    struct_lots = struct_units / contract_size
+    struct_tp_target = struct_entry + direction_mult * float(risk_reward) * struct_sl_dist
+
     # Half-Kelly from walk-forward backtest using matching risk_reward
     full_kelly_pct: float | None = None
     half_kelly_raw_pct: float | None = None
@@ -1717,12 +2154,28 @@ def compute_position_sizing(
                     f"Half-Kelly positive edge confirmed at RR {b:.2f}; capped at min(requested risk_pct, Half-Kelly, 5%)."
                 )
 
+    trade_gate = quant_report.get("trade_gate") or {}
+    gate_status = str(trade_gate.get("status") or "CLEAR")
+    allow_market_entry = bool(trade_gate.get("allow_market_entry", True))
+    gate_guidance = str(
+        trade_gate.get("action_guidance")
+        or "Use structural_sizing with limit pullback order inside sniper_execution_plan.entry_zone."
+    )
+    if gate_status == "NO_TRADE_VOLATILITY_SHOCK":
+        recommended_risk_pct = 0.0
+        kelly_note = "Trade Gate blocked (NO_TRADE_VOLATILITY_SHOCK); recommended risk overridden to 0%."
+
     rec_scale = (recommended_risk_pct / risk_pct) if risk_pct > 0 else 0.0
 
     return {
+        "engine_version": "quant_bot_v3_anti_trap",
         "symbol": symbol,
         "timeframe": quant_report.get("timeframe"),
         "signal": quant_report.get("signal"),
+        "raw_signal": quant_report.get("raw_signal", quant_report.get("signal")),
+        "trade_gate_status": gate_status,
+        "allow_market_entry": allow_market_entry,
+        "trade_gate_guidance": gate_guidance,
         "regime_mode": quant_report.get("regime_mode"),
         "bias": bias,
         "account_balance_usd": _safe_round(account_balance, 2),
@@ -1746,6 +2199,19 @@ def compute_position_sizing(
         "micro_lots": _safe_round(standard_lots * 100.0, 2),
         "notional_value_usd": _safe_round(notional_usd, 2),
         "effective_leverage": _safe_round(effective_leverage, 2),
+        "structural_sizing": {
+            "order_type": sniper.get("order_type", "LIMIT_PULLBACK"),
+            "sniper_entry_zone_low": sniper.get("entry_zone_low"),
+            "sniper_entry_zone_high": sniper.get("entry_zone_high"),
+            "preferred_limit_entry": _safe_round(struct_entry, price_dec),
+            "structural_stop_loss": _safe_round(struct_sl, price_dec),
+            "structural_stop_distance": _safe_round(struct_sl_dist, price_dec + 1),
+            "structural_sl_source": sniper.get("structural_sl_source", "ATR_FALLBACK"),
+            "take_profit_target": _safe_round(struct_tp_target, price_dec),
+            "structural_position_units": _safe_round(struct_units, 4),
+            "structural_standard_lots": _safe_round(struct_lots, 4),
+            "recommended_structural_lots": _safe_round(struct_lots * rec_scale, 4),
+        },
         "kelly_sizing": {
             "risk_reward": _safe_round(kelly_rr, 2),
             "backtest_trades": backtest_report.get("total_trades", 0) if backtest_report else 0,

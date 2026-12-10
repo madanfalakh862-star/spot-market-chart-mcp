@@ -866,38 +866,70 @@ class MarketDataService:
             norm_symbol, norm_tf, clamped_count, before=before
         )
 
+    @staticmethod
+    def _split_forming_candle(
+        candles: list[dict[str, Any]],
+        timeframe: str,
+        market_closed: bool = False,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, float | None, int | None]:
+        """Separate an unclosed currently forming bar from strictly closed bars."""
+        if not candles or market_closed or len(candles) <= 25:
+            return candles, None, None, None
+        tf_sec = TIMEFRAMES[timeframe]["seconds"]
+        now_ts = int(time.time())
+        last_bar_time = int(candles[-1]["time"])
+        if last_bar_time <= now_ts < (last_bar_time + tf_sec):
+            elapsed = max(0, now_ts - last_bar_time)
+            progress = min(100.0, (elapsed / float(tf_sec)) * 100.0)
+            remaining = max(0, (last_bar_time + tf_sec) - now_ts)
+            return candles[:-1], candles[-1], progress, remaining
+        return candles, None, None, None
+
     async def get_quant_analysis(
         self,
         symbol: str,
         timeframe: str = "H1",
         count: int = 300,
     ) -> dict[str, Any]:
-        """Run the 60-formula quantitative engine on live-synced OHLC candles."""
+        """Run the 60-formula v3 quantitative engine strictly on closed OHLC candles."""
         norm_symbol = normalize_symbol(symbol)
         norm_tf = normalize_timeframe(timeframe)
         lookback = min(max(int(count), 50), 2000)
+        fetch_count = min(lookback + 1, 2000)
 
         candle_payload = await self.get_candles(
-            norm_symbol, timeframe=norm_tf, count=lookback
+            norm_symbol, timeframe=norm_tf, count=fetch_count
         )
-        candles = candle_payload.get("candles") or []
+        raw_candles = candle_payload.get("candles") or []
+        market_closed = bool(candle_payload.get("market_closed", False))
+        closed_candles, forming_bar, progress_pct, sec_to_close = self._split_forming_candle(
+            raw_candles, timeframe=norm_tf, market_closed=market_closed
+        )
+        if len(closed_candles) > lookback:
+            closed_candles = closed_candles[-lookback:]
+
         decimals = SYMBOLS[norm_symbol]["decimals"]
         report = compute_quant_analysis(
             symbol=norm_symbol,
             timeframe=norm_tf,
-            candles=candles,
+            candles=closed_candles,
             decimals=decimals,
+            forming_candle=forming_bar,
+            bar_progress_pct=progress_pct,
+            seconds_until_bar_close=sec_to_close,
         )
         report["source"] = candle_payload.get("source")
         report["has_volume"] = candle_payload.get("has_volume", False)
         report["volume_type"] = candle_payload.get("volume_type", "none")
+        report["market_closed"] = market_closed
+        report["market_status"] = candle_payload.get("market_status", "OPEN")
         report["synced_with_live"] = candle_payload.get("synced_with_live", False)
         report["live_bid"] = candle_payload.get("live_bid")
         report["live_ask"] = candle_payload.get("live_ask")
         return report
 
     async def get_multi_timeframe_analysis(self, symbol: str) -> dict[str, Any]:
-        """Run 60-formula quantitative confluence across M15, H1, H4, and D1."""
+        """Run 60-formula v3 quantitative confluence & HTF swing gate across M15, H1, H4, and D1."""
         norm_symbol = normalize_symbol(symbol)
         tfs = ("M15", "H1", "H4", "D1")
         results = await asyncio.gather(
@@ -920,6 +952,10 @@ class MarketDataService:
                     "composite_score": res["composite_score"],
                     "confidence_pct": res["confidence_pct"],
                     "signal": res["signal"],
+                    "raw_signal": res.get("raw_signal", res["signal"]),
+                    "trade_gate": res.get("trade_gate"),
+                    "candle_confirmation": res.get("candle_confirmation"),
+                    "session_context": res.get("session_context"),
                     "regime": res["regime"],
                     "regime_mode": res["regime_mode"],
                     "last_price": res["last_price"],
@@ -931,6 +967,7 @@ class MarketDataService:
                     "structure_bias": res.get("market_structure", {}).get("structure_bias"),
                     "latest_bos_choch": res.get("market_structure", {}).get("latest_bos_choch"),
                     "risk_plan": res["risk_plan"],
+                    "sniper_execution_plan": res.get("sniper_execution_plan"),
                 }
 
         avg_score = round(sum(scores) / len(scores), 1) if scores else 0.0
@@ -945,12 +982,63 @@ class MarketDataService:
         else:
             confluence = "MIXED / NEUTRAL CONFLUENCE"
 
+        # Higher-Timeframe (H4/D1/H1) Intraday Swing Gate
+        h1_tf = summary_by_tf.get("H1") or {}
+        h4_tf = summary_by_tf.get("H4") or {}
+        d1_tf = summary_by_tf.get("D1") or {}
+        h1_gate = (h1_tf.get("trade_gate") or {}).get("status", "CLEAR")
+        h4_gate = (h4_tf.get("trade_gate") or {}).get("status", "CLEAR")
+        d1_gate = (d1_tf.get("trade_gate") or {}).get("status", "CLEAR")
+        h4_conf = float(h4_tf.get("confidence_pct") or 0.0)
+        d1_conf = float(d1_tf.get("confidence_pct") or 0.0)
+        h1_score = float(h1_tf.get("composite_score") or 0.0)
+        h4_score = float(h4_tf.get("composite_score") or 0.0)
+
+        if "NO_TRADE_VOLATILITY_SHOCK" in (h1_gate, h4_gate, d1_gate):
+            htf_gate = {
+                "status": "NO_TRADE_HTF_VOLATILITY_SHOCK",
+                "allow_swing_trade": False,
+                "reason": "Volatility shock detected on H1/H4/D1 (post-news climax); stand aside.",
+            }
+        elif h4_tf and d1_tf and h4_conf < 25.0 and d1_conf < 25.0:
+            htf_gate = {
+                "status": "NO_TRADE_HTF_NO_DIRECTION",
+                "allow_swing_trade": False,
+                "reason": f"Both H4 ({h4_conf:.1f}%) and D1 ({d1_conf:.1f}%) confidence are below 25%; no valid swing direction.",
+            }
+        elif h4_tf and abs(h4_score) >= 15.0 and abs(h1_score) >= 15.0 and (h1_score * h4_score) < 0:
+            htf_gate = {
+                "status": "WAIT_COUNTER_TREND_TO_H4",
+                "allow_swing_trade": False,
+                "reason": f"H1 ({h1_score:+.1f}) opposes H4 ({h4_score:+.1f}); wait for H1 to realign with H4.",
+            }
+        elif h1_gate == "WAIT_PULLBACK":
+            htf_gate = {
+                "status": "WAIT_PULLBACK_SNIPER_ZONE",
+                "allow_swing_trade": True,
+                "reason": "HTF aligned, but H1 is extended; use H1 sniper_execution_plan limit pullback zone rather than market order.",
+            }
+        elif h1_gate == "NO_TRADE_LOW_CONVICTION":
+            htf_gate = {
+                "status": "NO_TRADE_LOW_CONVICTION",
+                "allow_swing_trade": False,
+                "reason": "H1 closed-candle conviction is too weak; wait for clean closed-candle break.",
+            }
+        else:
+            htf_gate = {
+                "status": "ALIGNED_SWING_READY",
+                "allow_swing_trade": True,
+                "reason": "H1 closed-candle signal aligns with higher timeframes; execute with structural anti-sweep SL.",
+            }
+
         return {
+            "engine_version": "quant_bot_v3_anti_trap",
             "symbol": norm_symbol,
             "formula_count_per_timeframe": 60,
             "timeframes_analyzed": list(summary_by_tf.keys()),
             "average_composite_score": avg_score,
             "confluence_verdict": confluence,
+            "htf_swing_gate": htf_gate,
             "timeframes": summary_by_tf,
             "errors": errors,
         }
@@ -961,8 +1049,9 @@ class MarketDataService:
         timeframe: str = "H1",
         lookback: int = 500,
         risk_reward: float = 2.0,
+        use_anti_chase_filter: bool = True,
     ) -> dict[str, Any]:
-        """Run no-lookahead walk-forward backtest of the 60-formula regime-adaptive strategy."""
+        """Run no-lookahead walk-forward backtest of the 60-formula regime-adaptive v3 strategy."""
         norm_symbol = normalize_symbol(symbol)
         norm_tf = normalize_timeframe(timeframe)
         if lookback < 100 or lookback > 2000:
@@ -973,14 +1062,19 @@ class MarketDataService:
         candle_payload = await self.get_candles(
             norm_symbol, timeframe=norm_tf, count=int(lookback)
         )
-        candles = candle_payload.get("candles") or []
+        raw_candles = candle_payload.get("candles") or []
+        market_closed = bool(candle_payload.get("market_closed", False))
+        closed_candles, _, _, _ = self._split_forming_candle(
+            raw_candles, timeframe=norm_tf, market_closed=market_closed
+        )
         decimals = SYMBOLS[norm_symbol]["decimals"]
         result = run_walk_forward_backtest(
             symbol=norm_symbol,
             timeframe=norm_tf,
-            candles=candles,
+            candles=closed_candles,
             risk_reward=float(risk_reward),
             decimals=decimals,
+            use_anti_chase_filter=bool(use_anti_chase_filter),
         )
         result["source"] = candle_payload.get("source")
         result["has_volume"] = candle_payload.get("has_volume", False)
@@ -995,8 +1089,9 @@ class MarketDataService:
         timeframe: str = "H1",
         risk_reward: float = 3.0,
         lookback: int = 500,
+        use_anti_chase_filter: bool = True,
     ) -> dict[str, Any]:
-        """Calculate institutional ATR stop loss, lot/unit sizing, R:R, and Half-Kelly sizing."""
+        """Calculate institutional ATR & structural anti-sweep stop loss, lot sizing, R:R, and Half-Kelly."""
         norm_symbol = normalize_symbol(symbol)
         norm_tf = normalize_timeframe(timeframe)
         if account_balance <= 0:
@@ -1011,23 +1106,31 @@ class MarketDataService:
         candle_payload = await self.get_candles(
             norm_symbol, timeframe=norm_tf, count=int(lookback)
         )
-        candles = candle_payload.get("candles") or []
+        raw_candles = candle_payload.get("candles") or []
+        market_closed = bool(candle_payload.get("market_closed", False))
+        closed_candles, forming_bar, progress_pct, sec_to_close = self._split_forming_candle(
+            raw_candles, timeframe=norm_tf, market_closed=market_closed
+        )
         decimals = SYMBOLS[norm_symbol]["decimals"]
 
         quant_report = compute_quant_analysis(
             symbol=norm_symbol,
             timeframe=norm_tf,
-            candles=candles[-300:],
+            candles=closed_candles[-300:],
             decimals=decimals,
+            forming_candle=forming_bar,
+            bar_progress_pct=progress_pct,
+            seconds_until_bar_close=sec_to_close,
         )
         backtest_report: dict[str, Any] | None = None
-        if len(candles) >= 80:
+        if len(closed_candles) >= 80:
             backtest_report = run_walk_forward_backtest(
                 symbol=norm_symbol,
                 timeframe=norm_tf,
-                candles=candles,
+                candles=closed_candles,
                 risk_reward=float(risk_reward),
                 decimals=decimals,
+                use_anti_chase_filter=bool(use_anti_chase_filter),
             )
 
         sizing = compute_position_sizing(
