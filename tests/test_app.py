@@ -257,6 +257,99 @@ async def test_twelvedata_daily_date_and_missing_key(
 
 
 @pytest.mark.asyncio
+async def test_htf_swing_gate_fail_closed_when_data_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TWELVEDATA_API_KEY", "exhausted-key")
+    monkeypatch.delenv("TWELVEDATA_API_KEYS", raising=False)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "api.twelvedata.com" in str(request.url):
+            return httpx.Response(
+                200,
+                json={"status": "error", "code": 429, "message": "Quota API is not available"},
+            )
+        return httpx.Response(500)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        svc = MarketDataService(http_client=client)
+        mtf = await svc.get_multi_timeframe_analysis("XAUUSD")
+        assert mtf["timeframes_analyzed"] == []
+        assert mtf["confluence_verdict"] == "UNAVAILABLE (DATA ERROR)"
+        assert mtf["htf_swing_gate"]["status"] == "NO_TRADE_DATA_UNAVAILABLE"
+        assert mtf["htf_swing_gate"]["binary_decision"] == "HARD_NO_TRADE"
+        assert mtf["htf_swing_gate"]["allow_swing_trade"] is False
+
+
+@pytest.mark.asyncio
+async def test_twelvedata_multi_key_rotation_and_cross_tool_cache_sharing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timezone
+
+    monkeypatch.setenv("TWELVEDATA_API_KEY", "key-quota-dead,key-backup-live")
+    monkeypatch.delenv("TWELVEDATA_API_KEYS", raising=False)
+
+    td_calls: list[str] = []
+    # Build 260 clean weekday H1 bars in Twelve Data newest-first format
+    synth = _make_synthetic_candles(
+        n=260, start_price=3750.0, trend_per_bar=0.25, amp=4.0, base_ts=1794000000, step_sec=3600
+    )
+    td_values = [
+        {
+            "datetime": datetime.fromtimestamp(c["time"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+            "open": f"{c['open']:.2f}",
+            "high": f"{c['high']:.2f}",
+            "low": f"{c['low']:.2f}",
+            "close": f"{c['close']:.2f}",
+        }
+        for c in reversed(synth)
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "api.twelvedata.com" in url_str:
+            auth = request.headers.get("Authorization", "")
+            td_calls.append(auth)
+            if "key-quota-dead" in auth:
+                return httpx.Response(
+                    200,
+                    json={"status": "error", "code": 429, "message": "Quota API is not available"},
+                )
+            return httpx.Response(200, json={"status": "ok", "values": td_values})
+        if "swissquote.com" in url_str:
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "topo": {"platform": "SwissquoteLtd"},
+                        "spreadProfilePrices": [
+                            {"spreadProfile": "prime", "bid": 3800.0, "ask": 3800.5}
+                        ],
+                        "ts": 1796733170202,
+                    }
+                ],
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        svc = MarketDataService(http_client=client, cache_ttl=45.0)
+        # 1st call: key-quota-dead fails -> auto-rotates to key-backup-live and caches 1000-bar fetch
+        q1 = await svc.get_quant_analysis("XAUUSD", timeframe="H1", count=250)
+        assert q1["formula_count"] == 60
+        assert td_calls == ["apikey key-quota-dead", "apikey key-backup-live"]
+
+        # 2nd & 3rd calls with larger counts (300 & 500) must reuse the single cached 1000-bar fetch (0 extra TD calls!)
+        q2 = await svc.get_quant_analysis("XAUUSD", timeframe="H1", count=300)
+        ps = await svc.calculate_position_size(
+            "XAUUSD", account_balance=10000.0, risk_pct=1.0, timeframe="H1", lookback=500
+        )
+        assert q2["formula_count"] == 60
+        assert ps["position_units"] > 0
+        assert len(td_calls) == 2  # Zero extra Twelve Data calls!
+
+
+@pytest.mark.asyncio
 async def test_binance_fallback_host() -> None:
     calls: list[str] = []
 

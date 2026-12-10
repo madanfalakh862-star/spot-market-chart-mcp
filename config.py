@@ -114,9 +114,37 @@ _TIMEFRAME_ALIASES: dict[str, str] = {
 }
 
 
+TIMEFRAME_CACHE_TTL_SECONDS: dict[str, float] = {
+    "M1": 45.0,
+    "M5": 60.0,
+    "M15": 90.0,
+    "H1": 180.0,
+    "H4": 300.0,
+    "D1": 600.0,
+}
+
+
+def get_twelvedata_api_keys() -> list[str]:
+    """Return all configured Twelve Data API keys (supports comma-separated multi-key rotation)."""
+    raw_sources = [
+        os.getenv("TWELVEDATA_API_KEY", ""),
+        os.getenv("TWELVEDATA_API_KEYS", ""),
+    ]
+    keys: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_sources:
+        for part in raw.replace(";", ",").replace("\n", ",").split(","):
+            k = part.strip()
+            if k and k not in seen:
+                seen.add(k)
+                keys.append(k)
+    return keys
+
+
 def get_twelvedata_api_key() -> str:
-    """Return the configured Twelve Data API key from environment variables."""
-    return os.getenv("TWELVEDATA_API_KEY", "").strip()
+    """Return the primary configured Twelve Data API key from environment variables."""
+    keys = get_twelvedata_api_keys()
+    return keys[0] if keys else ""
 
 
 def normalize_symbol(symbol: str) -> str:

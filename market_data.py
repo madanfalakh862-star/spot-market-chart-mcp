@@ -20,9 +20,10 @@ from config import (
     CACHE_TTL_SECONDS,
     SWISSQUOTE_BASE_URL,
     SYMBOLS,
+    TIMEFRAME_CACHE_TTL_SECONDS,
     TIMEFRAMES,
     TWELVEDATA_BASE_URL,
-    get_twelvedata_api_key,
+    get_twelvedata_api_keys,
     normalize_symbol,
     normalize_timeframe,
 )
@@ -325,6 +326,7 @@ class MarketDataService:
         self.cache_ttl = float(cache_ttl)
         self._candle_cache: dict[tuple[str, str, int | None], dict[str, Any]] = {}
         self._cache_locks: dict[tuple[str, str, int | None], asyncio.Lock] = {}
+        self._td_key_cooldowns: dict[str, float] = {}
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._external_client is not None:
@@ -573,6 +575,21 @@ class MarketDataService:
             "candles": candles,
         }
 
+    def _effective_td_ttl(self, timeframe: str, before_key: int | None) -> float:
+        """Return cache TTL: smart per-TF scaling in production (>=10s), exact self.cache_ttl in fast tests."""
+        if before_key is not None:
+            return 300.0
+        if self.cache_ttl < 10.0:
+            return self.cache_ttl
+        return max(self.cache_ttl, float(TIMEFRAME_CACHE_TTL_SECONDS.get(timeframe, self.cache_ttl)))
+
+    @staticmethod
+    def _is_td_quota_error(status_code: int, message: str) -> bool:
+        low = message.lower()
+        return status_code == 429 or any(
+            kw in low for kw in ("quota", "credit", "limit", "too many", "run out")
+        )
+
     async def _fetch_twelvedata_candles(
         self,
         symbol: str,
@@ -584,7 +601,7 @@ class MarketDataService:
         tf_cfg = TIMEFRAMES[timeframe]
         before_key = int(before) if before is not None else None
         cache_key = (symbol, timeframe, before_key)
-        effective_ttl = 300.0 if before_key is not None else self.cache_ttl
+        effective_ttl = self._effective_td_ttl(timeframe, before_key)
         now_mono = time.monotonic()
 
         required_buffer = max(int(count) + 120, int(count * 1.65))
@@ -614,15 +631,23 @@ class MarketDataService:
                 ):
                     cache_hit = True
                 else:
-                    api_key = get_twelvedata_api_key()
-                    if not api_key:
+                    api_keys = get_twelvedata_api_keys()
+                    if not api_keys:
                         raise MarketDataError(
                             "TWELVEDATA_API_KEY is not configured.",
                             status_code=503,
                         )
 
-                    # Request extra buffer so requested `count` is still met after weekend + daily rollover filtering
-                    fetch_size = min(max(required_buffer, 260), 5000)
+                    # Order keys: active keys first, cooled-down keys last (still tried as fallback)
+                    now_m = time.monotonic()
+                    ready_keys = [k for k in api_keys if self._td_key_cooldowns.get(k, 0.0) <= now_m]
+                    cooled_keys = [k for k in api_keys if self._td_key_cooldowns.get(k, 0.0) > now_m]
+                    ordered_keys = ready_keys + cooled_keys
+
+                    # Fetch at least 1,000 raw bars on live requests (same 1 Twelve Data credit!)
+                    # so MTF (250), Quant (300), Position Size (500), and Correlation (150) all share 1 cached call.
+                    min_live_fetch = 1000 if before_key is None else 260
+                    fetch_size = min(max(required_buffer, min_live_fetch), 5000)
                     params: dict[str, Any] = {
                         "symbol": cfg["twelvedata_symbol"],
                         "interval": tf_cfg["twelvedata"],
@@ -639,50 +664,76 @@ class MarketDataService:
 
                     client = self._get_client()
                     stale_entry = self._candle_cache.get(cache_key)
-                    try:
-                        resp = await client.get(
-                            f"{TWELVEDATA_BASE_URL}/time_series",
-                            params=params,
-                            headers={"Authorization": f"apikey {api_key}"},
-                        )
-                    except httpx.HTTPError as exc:
-                        if stale_entry is not None:
-                            cached_entry = stale_entry
-                            cache_hit = True
-                            resp = None
-                        else:
-                            raise MarketDataError(
-                                f"Twelve Data request failed for {symbol}: {exc.__class__.__name__}"
-                            ) from exc
+                    resp: httpx.Response | None = None
+                    payload: Any = None
+                    last_error_msg = "Unknown Twelve Data error"
+                    last_status = 502
 
-                    if resp is not None:
+                    for candidate_key in ordered_keys:
+                        try:
+                            resp = await client.get(
+                                f"{TWELVEDATA_BASE_URL}/time_series",
+                                params=params,
+                                headers={"Authorization": f"apikey {candidate_key}"},
+                            )
+                        except httpx.HTTPError as exc:
+                            last_error_msg = exc.__class__.__name__
+                            last_status = 502
+                            resp = None
+                            continue
+
                         try:
                             payload = resp.json()
                         except ValueError:
                             payload = None
 
-                        if resp.status_code != 200 or not isinstance(payload, dict) or payload.get("status") == "error":
-                            if stale_entry is not None and stale_entry.get("candles"):
-                                cached_entry = stale_entry
-                                cache_hit = True
-                            else:
-                                msg = (
-                                    payload.get("message")
-                                    if isinstance(payload, dict) and payload.get("message")
-                                    else f"HTTP {resp.status_code}"
-                                )
-                                if api_key and api_key in str(msg):
-                                    msg = str(msg).replace(api_key, "[REDACTED]")
-                                upstream_status = (
-                                    502
-                                    if resp.status_code >= 500 or resp.status_code == 200
-                                    else resp.status_code
-                                )
-                                raise MarketDataError(
-                                    f"Twelve Data error for {symbol} ({timeframe}): {msg}",
-                                    status_code=upstream_status,
-                                )
+                        if (
+                            resp.status_code == 200
+                            and isinstance(payload, dict)
+                            and payload.get("status") != "error"
+                        ):
+                            # Clear any prior cooldown on success
+                            self._td_key_cooldowns.pop(candidate_key, None)
+                            break
+
+                        msg = (
+                            payload.get("message")
+                            if isinstance(payload, dict) and payload.get("message")
+                            else f"HTTP {resp.status_code}"
+                        )
+                        if candidate_key and candidate_key in str(msg):
+                            msg = str(msg).replace(candidate_key, "[REDACTED]")
+                        last_error_msg = str(msg)
+                        last_status = (
+                            502
+                            if resp.status_code >= 500 or resp.status_code == 200
+                            else resp.status_code
+                        )
+
+                        if self._is_td_quota_error(resp.status_code, last_error_msg):
+                            # Cool down exhausted key (15m if daily/quota unavailable, 65s if per-minute burst)
+                            cd_sec = 900.0 if ("day" in last_error_msg.lower() or "not available" in last_error_msg.lower()) else 65.0
+                            self._td_key_cooldowns[candidate_key] = time.monotonic() + cd_sec
+                            resp = None
+                            payload = None
+                            continue
+
+                        # Non-quota error (e.g. invalid symbol): stop rotating keys
+                        resp = None
+                        payload = None
+                        break
+
+                    if resp is None or not isinstance(payload, dict):
+                        if stale_entry is not None and stale_entry.get("candles"):
+                            cached_entry = stale_entry
+                            cache_hit = True
                         else:
+                            raise MarketDataError(
+                                f"Twelve Data error for {symbol} ({timeframe}): {last_error_msg}",
+                                status_code=last_status,
+                            )
+                    else:
+                        if True:
                             raw_values = payload.get("values")
                             if not isinstance(raw_values, list) or not raw_values:
                                 if before_key is not None:
@@ -973,7 +1024,9 @@ class MarketDataService:
                 }
 
         avg_score = round(sum(scores) / len(scores), 1) if scores else 0.0
-        if avg_score >= 40:
+        if not summary_by_tf:
+            confluence = "UNAVAILABLE (DATA ERROR)"
+        elif avg_score >= 40:
             confluence = "STRONG BULLISH CONFLUENCE"
         elif avg_score >= 15:
             confluence = "BULLISH BIAS"
@@ -984,12 +1037,12 @@ class MarketDataService:
         else:
             confluence = "MIXED / NEUTRAL CONFLUENCE"
 
-        # Higher-Timeframe (H4/D1/H1) Intraday Swing Gate + v4 Binary Math Gate
+        # Higher-Timeframe (H4/D1/H1) Intraday Swing Gate + v4 Binary Math Gate (STRICT FAIL-CLOSED)
         h1_tf = summary_by_tf.get("H1") or {}
         h4_tf = summary_by_tf.get("H4") or {}
         d1_tf = summary_by_tf.get("D1") or {}
-        h1_gate = (h1_tf.get("trade_gate") or {}).get("status", "CLEAR")
-        h4_gate = (h4_tf.get("trade_gate") or {}).get("status", "CLEAR")
+        h1_gate = (h1_tf.get("trade_gate") or {}).get("status", "NO_TRADE_DATA_UNAVAILABLE")
+        h4_gate = (h4_tf.get("trade_gate") or {}).get("status", "NO_TRADE_DATA_UNAVAILABLE")
         d1_gate = (d1_tf.get("trade_gate") or {}).get("status", "CLEAR")
         h1_bin = h1_tf.get("binary_decision") or {}
         h4_conf = float(h4_tf.get("confidence_pct") or 0.0)
@@ -997,29 +1050,42 @@ class MarketDataService:
         h1_score = float(h1_tf.get("composite_score") or 0.0)
         h4_score = float(h4_tf.get("composite_score") or 0.0)
 
-        if "NO_TRADE_VOLATILITY_SHOCK" in (h1_gate, h4_gate, d1_gate):
+        if not h1_tf or not h4_tf:
+            missing_tfs = [tf for tf in ("H1", "H4") if tf not in summary_by_tf]
+            htf_gate = {
+                "status": "NO_TRADE_DATA_UNAVAILABLE",
+                "binary_decision": "HARD_NO_TRADE",
+                "allow_swing_trade": False,
+                "reason": (
+                    f"Required timeframe data unavailable ({', '.join(missing_tfs)}); "
+                    "fail-closed HARD_NO_TRADE."
+                ),
+            }
+        elif "NO_TRADE_VOLATILITY_SHOCK" in (h1_gate, h4_gate, d1_gate):
             htf_gate = {
                 "status": "NO_TRADE_HTF_VOLATILITY_SHOCK",
                 "binary_decision": "HARD_NO_TRADE",
                 "allow_swing_trade": False,
                 "reason": "Volatility shock detected on H1/H4/D1 (post-news climax); stand aside.",
             }
-        elif h4_tf and d1_tf and h4_conf < 25.0 and d1_conf < 25.0:
+        elif d1_tf and h4_conf < 25.0 and d1_conf < 25.0:
             htf_gate = {
                 "status": "NO_TRADE_HTF_NO_DIRECTION",
                 "binary_decision": "HARD_NO_TRADE",
                 "allow_swing_trade": False,
                 "reason": f"Both H4 ({h4_conf:.1f}%) and D1 ({d1_conf:.1f}%) confidence are below 25%; no valid swing direction.",
             }
-        elif h4_tf and abs(h4_score) >= 15.0 and abs(h1_score) >= 15.0 and (h1_score * h4_score) < 0:
+        elif abs(h4_score) >= 15.0 and abs(h1_score) >= 15.0 and (h1_score * h4_score) < 0:
             htf_gate = {
                 "status": "WAIT_COUNTER_TREND_TO_H4",
                 "binary_decision": "HARD_NO_TRADE",
                 "allow_swing_trade": False,
                 "reason": f"H1 ({h1_score:+.1f}) opposes H4 ({h4_score:+.1f}); wait for H1 to realign with H4.",
             }
-        elif h1_bin and not bool(h1_bin.get("allow_trade", False)):
-            blockers_txt = "; ".join(h1_bin.get("blockers") or ["Monte Carlo / Kalman Minim-SL gate blocked."])
+        elif not h1_bin or not bool(h1_bin.get("allow_trade", False)):
+            blockers_txt = "; ".join(
+                h1_bin.get("blockers") or ["Monte Carlo / Kalman Minim-SL gate blocked."]
+            )
             htf_gate = {
                 "status": "HARD_NO_TRADE_HEAVY_MATH_BLOCK",
                 "binary_decision": "HARD_NO_TRADE",
@@ -1029,14 +1095,14 @@ class MarketDataService:
         elif h1_gate == "WAIT_PULLBACK":
             htf_gate = {
                 "status": "WAIT_PULLBACK_SNIPER_ZONE",
-                "binary_decision": h1_bin.get("decision", "EXECUTE_LIMIT"),
+                "binary_decision": h1_bin["decision"],
                 "allow_swing_trade": True,
                 "reason": "HTF + Heavy-Math Minim-SL gates passed; enter via H1 sniper_execution_plan limit pullback zone only.",
             }
         else:
             htf_gate = {
                 "status": "ALIGNED_SWING_READY",
-                "binary_decision": h1_bin.get("decision", "EXECUTE_LIMIT"),
+                "binary_decision": h1_bin["decision"],
                 "allow_swing_trade": True,
                 "reason": "H1 closed-candle + NumPy Heavy-Math (Kalman/GARCH/Monte Carlo) align with H4/D1; execute Minim-SL plan.",
             }
