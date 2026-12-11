@@ -195,13 +195,16 @@ class TelegramRemoteBot:
         )
         mode_btn = "🕐 Pindah Closed Bar" if mode == "LIVE_5S" else f"⚡ Pindah Live {poll_s} Detik"
 
+        locked_cnt = int(st.get("locked_trades_count") or 0)
+        active_btn_lbl = f"📌 Sinyal Aktif ({locked_cnt})" if locked_cnt > 0 else "📌 Sinyal Aktif"
+
         text = (
             "🤖 <b>QUANT BOT v4 — HEAVY-MATH REMOTE</b>\n"
             f"• Status Auto-Scanner : <b>{status_badge}</b>\n"
             f"• Radar Kecepatan     : <b>{mode_badge}</b>\n"
             f"• Timeframe &amp; HTF     : <b>{tf}</b> (Filter {htf_txt})\n"
             f"• Pair Dipantau       : <code>{', '.join(active_pairs)}</code> ({len(active_pairs)}/{len(SYMBOLS)})\n"
-            f"• Mesin Target        : <b>Tembok-ke-Tembok SL &amp; TP Max</b> (Non-RR)\n"
+            f"• Sinyal Terkunci     : <b>{locked_cnt} aktif</b> (1 sinyal/pair hingga TP Max/BE+/SL)\n"
             f"• Total Scan / Sinyal : <code>{st['total_scans']}</code> tick · <code>{st['alerts_sent']}</code> sinyal\n\n"
             "<i>Pilih aksi lewat tombol di bawah:</i>"
         )
@@ -216,14 +219,15 @@ class TelegramRemoteBot:
                     {"text": "🔎 Scan Sekarang", "callback_data": "cb:scan_now"},
                 ],
                 [
+                    {"text": active_btn_lbl, "callback_data": "cb:active_trades"},
                     {"text": "🎯 Pilih Pair Scan", "callback_data": "cb:pairs"},
+                ],
+                [
                     {"text": "📊 Analisa Quant", "callback_data": "cb:quant_pick"},
-                ],
-                [
                     {"text": "💵 Harga Live 5 Pair", "callback_data": "cb:prices"},
-                    {"text": "🌐 Korelasi 5 Pair", "callback_data": "cb:corr"},
                 ],
                 [
+                    {"text": "🌐 Korelasi 5 Pair", "callback_data": "cb:corr"},
                     {"text": "⚙️ Status Server", "callback_data": "cb:status"},
                 ],
             ]
@@ -468,7 +472,16 @@ class TelegramRemoteBot:
             dec = str(item.get("binary_decision") or "HARD_NO_TRADE")
             allow = bool(item.get("allow_trade", False))
             status = str(item.get("status") or "")
-            if allow:
+            if status.startswith("LOCKED_"):
+                tr = item.get("locked_trade") or {}
+                t_dir = "BUY" if tr.get("direction") == "LONG" else "SELL"
+                t_st = tr.get("status", "ACTIVE")
+                lines.append(
+                    f"🔒 <b>{sym}</b>: <b>DIKUNCI ({t_st} {t_dir})</b>\n"
+                    f"  Entry <code>{tr.get('entry_price')}</code> | Live <code>{tr.get('last_price')}</code>\n"
+                    f"  SL/BE <code>{tr.get('current_sl')}</code> | TP1 <code>{tr.get('tp1')}</code> | Max <code>{tr.get('tp_max')}</code>"
+                )
+            elif allow:
                 actionable_syms.append(sym)
                 icon = "🟢" if "LONG" in dec else "🔴"
                 mode_lbl = "SEKARANG" if dec.endswith("_NOW") else "LIMIT"
@@ -495,10 +508,66 @@ class TelegramRemoteBot:
         buttons.append(
             [
                 {"text": "🔄 Scan Ulang", "callback_data": "cb:scan_now"},
-                {"text": "🏠 Menu Utama", "callback_data": "cb:menu"},
+                {"text": "📌 Sinyal Aktif", "callback_data": "cb:active_trades"},
+                {"text": "🏠 Menu", "callback_data": "cb:menu"},
             ]
         )
         return "\n".join(lines), {"inline_keyboard": buttons}
+
+    def _render_active_trades(self) -> tuple[str, dict[str, Any]]:
+        summary = self._scanner.get_active_trades_summary()
+        active = summary.get("active_trades") or {}
+        history = summary.get("recent_history") or []
+        lines = [
+            f"📌 <b>SINYAL AKTIF &amp; TERKUNCI ({len(active)})</b>",
+            "<i>Setiap pair dikunci 1 sinyal hingga kena TP Max / BE+ / SL / Dibatalkan.</i>",
+            "",
+        ]
+        cancel_row: list[dict[str, str]] = []
+        if not active:
+            lines.append("• <i>Tidak ada sinyal aktif yang terkunci saat ini — semua pair siap memindai.</i>")
+        else:
+            for sym, tr in active.items():
+                dec = int((SYMBOLS.get(sym) or {}).get("decimals", 2))
+                is_long = tr.get("direction") == "LONG"
+                dir_lbl = "BUY" if is_long else "SELL"
+                entry = float(tr["entry_price"])
+                live = float(tr.get("last_price") or entry)
+                diff = (live - entry) if is_long else (entry - live)
+                diff_txt = f"{diff:+.{dec}f}"
+                tp_tag = " [TP2 ✅]" if tr.get("tp2_hit") else (" [TP1 ✅ -> BE+]" if tr.get("tp1_hit") else "")
+                lines.append(
+                    f"🔒 <b>{sym} ({tr.get('timeframe')})</b> — <b>{dir_lbl}</b> (<code>{tr.get('status')}</code>){tp_tag}\n"
+                    f"• Entry: <code>{entry:.{dec}f}</code> | Live: <code>{live:.{dec}f}</code> (<code>{diff_txt}</code>)\n"
+                    f"• SL/BE+: <code>{tr['current_sl']:.{dec}f}</code> | TP1: <code>{tr['tp1']:.{dec}f}</code>\n"
+                    f"• TP2: <code>{tr['tp2']:.{dec}f}</code> | TP Max: <code>{tr['tp_max']:.{dec}f}</code>\n"
+                )
+                cancel_row.append(
+                    {"text": f"❌ Batal {sym}", "callback_data": f"cb:cancel_trade:{sym}"}
+                )
+
+        if history:
+            lines.extend(["<b>📜 Riwayat Terakhir:</b>"])
+            for h in history[:5]:
+                out = str(h.get("outcome") or "")
+                pts = h.get("points_result")
+                icon = "🏆" if out == "TP_MAX_HIT" else ("🔒" if out == "BE_HIT" else ("🛑" if out == "SL_HIT" else "🚫"))
+                lines.append(
+                    f"{icon} <b>{h.get('symbol')}</b> ({h.get('direction')}): <code>{out}</code> ({pts:+} poin)"
+                    if isinstance(pts, (int, float))
+                    else f"{icon} <b>{h.get('symbol')}</b>: <code>{out}</code>"
+                )
+
+        rows: list[list[dict[str, str]]] = []
+        if cancel_row:
+            rows.append(cancel_row[:3])
+        rows.append(
+            [
+                {"text": "🔄 Refresh Posisi", "callback_data": "cb:active_trades"},
+                {"text": "🏠 Menu Utama", "callback_data": "cb:menu"},
+            ]
+        )
+        return "\n".join(lines), {"inline_keyboard": rows}
 
     def _render_status(self) -> tuple[str, dict[str, Any]]:
         st = self._scanner.get_status()
@@ -513,7 +582,8 @@ class TelegramRemoteBot:
             f"• Radar Kecepatan : <b>{mode_txt}</b>",
             f"• Timeframe       : <b>{st['scan_timeframe']}</b>",
             f"• Pair Aktif      : <code>{', '.join(st['active_symbols'])}</code>",
-            f"• Target Mode     : <b>Tembok-ke-Tembok SL &amp; TP Max</b> (Non-RR)",
+            f"• Sinyal Terkunci : <b>{st.get('locked_trades_count', 0)}</b> aktif (anti-spam)",
+            f"• Target Mode     : <b>SnR-ke-SnR Heavy-Math SL &amp; TP Max</b> (Non-RR)",
             f"• Total Tick Scan : <code>{st['total_scans']}</code> (Live 5d: <code>{st.get('live_ticks', 0)}</code>) | Sinyal: <code>{st['alerts_sent']}</code>",
             f"• Scan Terakhir   : <code>{st['last_scan_iso'] or 'Belum pernah'}</code>",
             f"• Scan Berikutnya : <code>{st['next_scan_iso'] or 'Standby'}</code>",
@@ -602,6 +672,23 @@ class TelegramRemoteBot:
                 txt, kb = self._build_main_menu()
                 await self._edit_or_send(chat_id, message_id, txt, reply_markup=kb)
                 return {"handled": True, "action": "toggle_mode", "mode": new_mode}
+
+            if data == "cb:active_trades":
+                await self._answer_callback(cq_id)
+                txt, kb = self._render_active_trades()
+                await self._edit_or_send(chat_id, message_id, txt, reply_markup=kb)
+                return {"handled": True, "action": "active_trades"}
+
+            if data.startswith("cb:cancel_trade:"):
+                sym = normalize_symbol(data.split(":", 2)[2])
+                res = await self._scanner.cancel_active_trade(sym, notify_telegram=False)
+                await self._answer_callback(
+                    cq_id,
+                    f"🔓 Kunci {sym} dibatalkan" if res.get("cancelled") else f"{sym} tidak sedang terkunci",
+                )
+                txt, kb = self._render_active_trades()
+                await self._edit_or_send(chat_id, message_id, txt, reply_markup=kb)
+                return {"handled": True, "action": "cancel_trade", "symbol": sym, "cancelled": res.get("cancelled")}
 
             if data == "cb:pairs":
                 await self._answer_callback(cq_id)
@@ -709,6 +796,26 @@ class TelegramRemoteBot:
                 txt, kb = self._build_main_menu()
                 await self._send(chat_id, txt, reply_markup=kb)
                 return {"handled": True, "action": "menu"}
+
+            if cmd in {"/active", "/posisi", "/trades"}:
+                txt, kb = self._render_active_trades()
+                await self._send(chat_id, txt, reply_markup=kb)
+                return {"handled": True, "action": "active_trades"}
+
+            if cmd in {"/cancel", "/batal"}:
+                if len(parts) < 2:
+                    txt, kb = self._render_active_trades()
+                    await self._send(chat_id, txt, reply_markup=kb)
+                    return {"handled": True, "action": "active_trades"}
+                sym = normalize_symbol(parts[1])
+                res = await self._scanner.cancel_active_trade(sym, notify_telegram=True)
+                if not res.get("cancelled"):
+                    await self._send(
+                        chat_id,
+                        f"ℹ️ Tidak ada sinyal terkunci untuk <b>{sym}</b>.",
+                        reply_markup=self._back_menu_keyboard(),
+                    )
+                return {"handled": True, "action": "cancel_trade", "symbol": sym}
 
             if cmd in {"/price", "/prices", "/harga"}:
                 txt, kb = await self._render_live_prices()

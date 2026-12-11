@@ -25,7 +25,7 @@ from typing import Any
 
 import httpx
 
-from config import SYMBOLS, normalize_symbol, normalize_timeframe
+from config import SYMBOLS, TIMEFRAMES, normalize_symbol, normalize_timeframe
 from market_data import MarketDataError, MarketDataService, _is_fx_market_closed, market_service
 
 ALLOWED_SCAN_TIMEFRAMES = ("M15", "H1")
@@ -277,10 +277,122 @@ def format_telegram_signal_message(
     lines.extend(
         [
             "",
+            "🔒 <i>Sinyal ini otomatis DIKUNCI (anti-spam) sampai menyentuh TP Max / BE+ / SL / Dibatalkan.</i>",
             "⚠️ <i>Cek berita High-Impact (FOMC/CPI/NFP) 2 jam ke depan sebelum eksekusi.</i>",
         ]
     )
     return "\n".join(lines)
+
+
+def _fmt_duration(seconds: float) -> str:
+    secs = max(0, int(seconds))
+    mins, s = divmod(secs, 60)
+    hrs, m = divmod(mins, 60)
+    if hrs > 0:
+        return f"{hrs}j {m}m"
+    if m > 0:
+        return f"{m}m {s}d"
+    return f"{s}d"
+
+
+def _format_trade_event_message(
+    event_type: str,
+    trade: dict[str, Any],
+    px: float,
+) -> str:
+    """Format instant Telegram lifecycle alerts for LIMIT FILL, TP1, TP2, TP MAX, BE+, SL, or CANCEL."""
+    sym = str(trade["symbol"])
+    tf = str(trade["timeframe"])
+    direction = str(trade["direction"])
+    is_long = direction == "LONG"
+    dir_txt = "BUY" if is_long else "SELL"
+    dec = int((SYMBOLS.get(sym) or {}).get("decimals", 2))
+    entry = float(trade["entry_price"])
+    diff_signed = (px - entry) if is_long else (entry - px)
+    pts = f"{abs(diff_signed):.{dec}f}"
+    sign_pts = f"+{pts}" if diff_signed >= 0 else f"-{pts}"
+    dur = _fmt_duration(time.time() - float(trade.get("opened_at") or time.time()))
+    now_wib = _wib_str(time.time())
+
+    if event_type == "LIMIT_FILLED":
+        return (
+            f"⚡ <b>LIMIT TERJEMPUT (POSISI AKTIF) — {sym} ({tf})</b>\n"
+            f"Arah: <b>{dir_txt}</b> | Harga Jemput: <code>{px:.{dec}f}</code>\n"
+            f"• SL Anti-Sweep : <code>{trade['current_sl']:.{dec}f}</code>\n"
+            f"• TP1 Safe      : <code>{trade['tp1']:.{dec}f}</code> (geser SL ke BE+ <code>{trade['be_stop']:.{dec}f}</code>)\n"
+            f"• TP2 Core      : <code>{trade['tp2']:.{dec}f}</code>\n"
+            f"• TP Max        : <code>{trade['tp_max']:.{dec}f}</code>\n"
+            f"Waktu: <code>{now_wib}</code>"
+        )
+
+    if event_type == "TP1_HIT":
+        return (
+            f"✅ <b>TP1 SAFE KENA! — {sym} ({tf})</b>\n"
+            f"Arah: <b>{dir_txt}</b> | Entry: <code>{entry:.{dec}f}</code> → Hit: <code>{px:.{dec}f}</code> (<b>{sign_pts}</b>)\n"
+            f"🔒 <b>SL otomatis digeser ke Break-Even+:</b> <code>{trade['be_stop']:.{dec}f}</code> (0% risiko rugi!)\n"
+            f"• Lanjut menuju TP2: <code>{trade['tp2']:.{dec}f}</code> | TP Max: <code>{trade['tp_max']:.{dec}f}</code>\n"
+            f"Durasi: <code>{dur}</code> · <code>{now_wib}</code>"
+        )
+
+    if event_type == "TP2_HIT":
+        return (
+            f"🎯 <b>TP2 CORE KENA! — {sym} ({tf})</b>\n"
+            f"Arah: <b>{dir_txt}</b> | Entry: <code>{entry:.{dec}f}</code> → Hit: <code>{px:.{dec}f}</code> (<b>{sign_pts}</b>)\n"
+            f"• SL Aman di BE+: <code>{trade['be_stop']:.{dec}f}</code>\n"
+            f"• Target Akhir TP Max: <code>{trade['tp_max']:.{dec}f}</code>\n"
+            f"Durasi: <code>{dur}</code> · <code>{now_wib}</code>"
+        )
+
+    if event_type == "TP_MAX_HIT":
+        return (
+            f"🏆 <b>TP MAX KENA (TEMBOK AKHIR)! — {sym} ({tf})</b>\n"
+            f"Arah: <b>{dir_txt}</b> | Entry: <code>{entry:.{dec}f}</code> → Target: <code>{px:.{dec}f}</code> (<b>{sign_pts}</b>)\n"
+            f"Durasi: <code>{dur}</code> · <code>{now_wib}</code>\n"
+            "🔓 <i>Posisi selesai &amp; kunci dibuka — radar kembali aktif memindai sinyal baru.</i>"
+        )
+
+    if event_type == "BE_HIT":
+        return (
+            f"🔒 <b>BREAK-EVEN+ EXIT (AMAN — TP1 SUDAH KENA) — {sym} ({tf})</b>\n"
+            f"Arah: <b>{dir_txt}</b> | Entry: <code>{entry:.{dec}f}</code> → Exit BE+: <code>{px:.{dec}f}</code> (<b>{sign_pts}</b>)\n"
+            f"Durasi: <code>{dur}</code> · <code>{now_wib}</code>\n"
+            "🔓 <i>Sisa posisi ditutup aman tanpa rugi &amp; kunci dibuka — radar kembali aktif.</i>"
+        )
+
+    if event_type == "SL_HIT":
+        return (
+            f"🛑 <b>STOP LOSS KENA — {sym} ({tf})</b>\n"
+            f"Arah: <b>{dir_txt}</b> | Entry: <code>{entry:.{dec}f}</code> → SL: <code>{px:.{dec}f}</code> (<b>{sign_pts}</b>)\n"
+            f"Durasi: <code>{dur}</code> · <code>{now_wib}</code>\n"
+            "🔓 <i>Kunci dibuka — radar kembali aktif mencari setup SnR baru.</i>"
+        )
+
+    if event_type == "CANCEL_SL_BEFORE_FILL":
+        return (
+            f"🚫 <b>SETUP LIMIT DIBATALKAN — {sym} ({tf})</b>\n"
+            f"Arah: <b>{dir_txt}</b> | Harga (<code>{px:.{dec}f}</code>) menembus batas invalidasi SL (<code>{trade['initial_sl']:.{dec}f}</code>) sebelum menjemput area limit.\n"
+            "🔓 <i>Kunci dibuka — tidak ada posisi aktif, radar mencari setup baru.</i>"
+        )
+
+    if event_type == "CANCEL_TP1_MISSED":
+        return (
+            f"⏭️ <b>SETUP LIMIT DIBATALKAN (TERTINGGAL) — {sym} ({tf})</b>\n"
+            f"Arah: <b>{dir_txt}</b> | Harga (<code>{px:.{dec}f}</code>) langsung menyentuh TP1 (<code>{trade['tp1']:.{dec}f}</code>) tanpa menjemput area limit.\n"
+            "🔓 <i>Kunci dibuka — radar mencari peluang berikutnya.</i>"
+        )
+
+    if event_type == "CANCEL_EXPIRED":
+        return (
+            f"⌛ <b>SETUP LIMIT KEDALUWARSA — {sym} ({tf})</b>\n"
+            f"Arah: <b>{dir_txt}</b> | Area limit tidak tersentuh dalam batas waktu struktur.\n"
+            "🔓 <i>Kunci dibuka — radar kembali memindai.</i>"
+        )
+
+    return (
+        f"🔓 <b>SINYAL DIBATALKAN MANUAL — {sym} ({tf})</b>\n"
+        f"Arah: <b>{dir_txt}</b> | Harga terakhir: <code>{px:.{dec}f}</code>\n"
+        "🔓 <i>Kunci dibuka — radar kembali aktif mencari sinyal baru.</i>"
+    )
 
 
 def format_quant_report_telegram(
@@ -382,6 +494,8 @@ class AutoScannerService:
         self._latest_results: dict[str, dict[str, Any]] = {}
         self._last_alerted: dict[tuple[str, str], tuple[int, str]] = {}
         self._pending_confirm: dict[tuple[str, str], tuple[int, str, int]] = {}
+        self._active_trades: dict[str, dict[str, Any]] = {}
+        self._trade_history: list[dict[str, Any]] = []
 
     def _get_http(self) -> httpx.AsyncClient:
         if self._external_http is not None:
@@ -613,6 +727,210 @@ class AutoScannerService:
         )
         return await self.send_telegram_message(msg)
 
+    def _lock_trade_from_signal(
+        self,
+        symbol: str,
+        timeframe: str,
+        decision: str,
+        quant_rep: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Lock `symbol` onto the emitted signal so no duplicate alerts can fire until TP Max / BE+ / SL / Cancel."""
+        sniper = quant_rep.get("sniper_execution_plan") or {}
+        conf = quant_rep.get("candle_confirmation") or {}
+        closed_bar_time = int(conf.get("closed_bar_time") or int(time.time()))
+        direction = "LONG" if "LONG" in decision else "SHORT"
+        is_now = decision.endswith("_NOW")
+
+        entry_px = float(
+            (quant_rep.get("live_price") if is_now else None)
+            or sniper.get("entry_price_active")
+            or sniper.get("preferred_limit_entry")
+            or quant_rep.get("closed_bar_close")
+            or 0.0
+        )
+        zone_low = float(sniper.get("entry_zone_low") or entry_px)
+        zone_high = float(sniper.get("entry_zone_high") or entry_px)
+        initial_sl = float(sniper.get("structural_stop_loss") or entry_px)
+        be_stop = float(sniper.get("break_even_stop_after_tp1") or entry_px)
+        tp1 = float(sniper.get("tp1_math") or sniper.get("tp1_safe_1_1r") or entry_px)
+        tp2 = float(sniper.get("tp2_math") or sniper.get("take_profit_2r") or tp1)
+        tp_max = float(sniper.get("tp_max_math") or sniper.get("take_profit_3r") or tp2)
+        now_ts = time.time()
+
+        trade = {
+            "id": f"{symbol}-{timeframe}-{closed_bar_time}",
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "direction": direction,
+            "decision": decision,
+            "entry_mode": "NOW" if is_now else "LIMIT",
+            "status": "ACTIVE" if is_now else "PENDING_LIMIT",
+            "entry_price": entry_px,
+            "zone_low": min(zone_low, zone_high),
+            "zone_high": max(zone_low, zone_high),
+            "initial_sl": initial_sl,
+            "current_sl": initial_sl,
+            "be_stop": be_stop,
+            "tp1": tp1,
+            "tp2": tp2,
+            "tp_max": tp_max,
+            "tp1_hit": False,
+            "tp2_hit": False,
+            "last_price": float(quant_rep.get("live_price") or quant_rep.get("closed_bar_close") or entry_px),
+            "opened_at": now_ts,
+            "filled_at": now_ts if is_now else None,
+            "closed_bar_time": closed_bar_time,
+        }
+        self._active_trades[symbol] = trade
+        return trade
+
+    def _close_locked_trade(
+        self,
+        symbol: str,
+        outcome: str,
+        exit_price: float,
+    ) -> dict[str, Any] | None:
+        trade = self._active_trades.pop(symbol, None)
+        if trade is None:
+            return None
+        dec = int((SYMBOLS.get(symbol) or {}).get("decimals", 2))
+        entry = float(trade["entry_price"])
+        is_long = trade["direction"] == "LONG"
+        diff = (exit_price - entry) if is_long else (entry - exit_price)
+        record = {
+            **trade,
+            "status": "CLOSED",
+            "outcome": outcome,
+            "exit_price": round(float(exit_price), dec),
+            "points_result": round(diff, dec),
+            "closed_at": time.time(),
+        }
+        self._trade_history.insert(0, record)
+        if len(self._trade_history) > 20:
+            self._trade_history = self._trade_history[:20]
+        self._pending_confirm.pop((symbol, str(trade["timeframe"])), None)
+        return record
+
+    async def evaluate_active_trade_tick(
+        self,
+        symbol: str,
+        live_px: float,
+        send_alerts: bool = True,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate 1 locked trade against a live price tick for Limit Fill / TP1 / TP2 / TP Max / BE+ / SL / Cancel."""
+        trade = self._active_trades.get(symbol)
+        if trade is None:
+            return {"locked": False, "event": None}
+
+        now = float(now_ts) if now_ts is not None else time.time()
+        px = float(live_px)
+        trade["last_price"] = px
+        is_long = trade["direction"] == "LONG"
+        events: list[str] = []
+
+        async def _emit(ev_type: str) -> None:
+            events.append(ev_type)
+            if send_alerts:
+                msg = _format_trade_event_message(ev_type, trade, px)
+                await self.send_telegram_message(msg)
+
+        if trade["status"] == "PENDING_LIMIT":
+            # 1. Check invalidation before fill (hit SL or ran straight to TP1 or expired)
+            hit_sl_before = (px <= trade["initial_sl"]) if is_long else (px >= trade["initial_sl"])
+            hit_tp1_missed = (px >= trade["tp1"]) if is_long else (px <= trade["tp1"])
+            tf_sec = TIMEFRAMES.get(str(trade["timeframe"]), {"seconds": 900})["seconds"]
+            expired = (now - float(trade["opened_at"])) >= (16 * float(tf_sec))
+
+            if hit_sl_before:
+                await _emit("CANCEL_SL_BEFORE_FILL")
+                closed = self._close_locked_trade(symbol, "CANCEL_SL_BEFORE_FILL", px)
+                return {"locked": False, "event": "CANCEL_SL_BEFORE_FILL", "trade": closed}
+            if hit_tp1_missed:
+                await _emit("CANCEL_TP1_MISSED")
+                closed = self._close_locked_trade(symbol, "CANCEL_TP1_MISSED", px)
+                return {"locked": False, "event": "CANCEL_TP1_MISSED", "trade": closed}
+            if expired:
+                await _emit("CANCEL_EXPIRED")
+                closed = self._close_locked_trade(symbol, "CANCEL_EXPIRED", px)
+                return {"locked": False, "event": "CANCEL_EXPIRED", "trade": closed}
+
+            # 2. Check limit fill: require genuine pullback to preferred_limit_entry on the SnR wall
+            filled = (px <= trade["entry_price"]) if is_long else (px >= trade["entry_price"])
+            if filled:
+                trade["status"] = "ACTIVE"
+                trade["entry_price"] = px
+                trade["filled_at"] = now
+                await _emit("LIMIT_FILLED")
+            return {"locked": True, "event": events[-1] if events else None, "trade": dict(trade)}
+
+        # status == "ACTIVE": monitor SL / BE+ / TP1 / TP2 / TP Max
+        if not trade["tp1_hit"]:
+            hit_sl = (px <= trade["initial_sl"]) if is_long else (px >= trade["initial_sl"])
+            if hit_sl:
+                await _emit("SL_HIT")
+                closed = self._close_locked_trade(symbol, "SL_HIT", px)
+                return {"locked": False, "event": "SL_HIT", "trade": closed}
+        else:
+            hit_be = (px <= trade["be_stop"]) if is_long else (px >= trade["be_stop"])
+            if hit_be:
+                await _emit("BE_HIT")
+                closed = self._close_locked_trade(symbol, "BE_HIT", px)
+                return {"locked": False, "event": "BE_HIT", "trade": closed}
+
+        hit_tp_max = (px >= trade["tp_max"]) if is_long else (px <= trade["tp_max"])
+        if hit_tp_max:
+            trade["tp1_hit"] = True
+            trade["tp2_hit"] = True
+            await _emit("TP_MAX_HIT")
+            closed = self._close_locked_trade(symbol, "TP_MAX_HIT", px)
+            return {"locked": False, "event": "TP_MAX_HIT", "trade": closed}
+
+        hit_tp2 = (not trade["tp2_hit"]) and (
+            (px >= trade["tp2"]) if is_long else (px <= trade["tp2"])
+        )
+        if hit_tp2:
+            if not trade["tp1_hit"]:
+                trade["tp1_hit"] = True
+                trade["current_sl"] = trade["be_stop"]
+            trade["tp2_hit"] = True
+            await _emit("TP2_HIT")
+            return {"locked": True, "event": "TP2_HIT", "trade": dict(trade)}
+
+        hit_tp1 = (not trade["tp1_hit"]) and (
+            (px >= trade["tp1"]) if is_long else (px <= trade["tp1"])
+        )
+        if hit_tp1:
+            trade["tp1_hit"] = True
+            trade["current_sl"] = trade["be_stop"]
+            await _emit("TP1_HIT")
+            return {"locked": True, "event": "TP1_HIT", "trade": dict(trade)}
+
+        return {"locked": True, "event": None, "trade": dict(trade)}
+
+    async def cancel_active_trade(
+        self, symbol: str, notify_telegram: bool = True
+    ) -> dict[str, Any]:
+        """Manually cancel and unlock an active/pending signal lock for `symbol`."""
+        norm_sym = normalize_symbol(symbol)
+        trade = self._active_trades.get(norm_sym)
+        if trade is None:
+            return {"cancelled": False, "symbol": norm_sym, "reason": "No active locked signal."}
+        px = float(trade.get("last_price") or trade["entry_price"])
+        if notify_telegram:
+            msg = _format_trade_event_message("CANCEL_MANUAL", trade, px)
+            await self.send_telegram_message(msg)
+        closed = self._close_locked_trade(norm_sym, "CANCEL_MANUAL", px)
+        return {"cancelled": True, "symbol": norm_sym, "trade": closed}
+
+    def get_active_trades_summary(self) -> dict[str, Any]:
+        """Return currently locked active/pending signals and recent closed outcomes."""
+        return {
+            "active_count": len(self._active_trades),
+            "active_trades": {k: dict(v) for k, v in self._active_trades.items()},
+            "recent_history": list(self._trade_history[:10]),
+        }
+
     async def _scan_single_symbol(
         self,
         symbol: str,
@@ -622,7 +940,7 @@ class AutoScannerService:
         risk_pct: float,
         realtime_tick: bool = False,
     ) -> dict[str, Any]:
-        """Evaluate 1 symbol using two-stage quota-saving HTF + NumPy Heavy-Math Wall-to-Wall gating."""
+        """Evaluate 1 symbol: monitor active locked trade first (0 TD credits), else run two-stage Heavy-Math scan."""
         now_ts = int(time.time())
         if symbol != "BTCUSD":
             closed, reason = _is_fx_market_closed(symbol, now_ts, "LIVE")
@@ -637,6 +955,73 @@ class AutoScannerService:
                     "twelvedata_credit_used": False,
                     "alert_sent": False,
                 }
+
+        # 0. Active Signal Lock Guard: monitor SL/BE+/TP1/TP2/TP Max on live tick & skip new entry scan while locked!
+        locked_trade = self._active_trades.get(symbol)
+        if locked_trade is not None:
+            live_px: float | None = None
+            if hasattr(self._service, "get_live_price"):
+                try:
+                    q = await self._service.get_live_price(symbol)
+                    if not q.get("market_closed") and q.get("mid") is not None:
+                        live_px = float(q["mid"])
+                except Exception:
+                    live_px = None
+
+            if live_px is None:
+                tr = dict(locked_trade)
+                return {
+                    "symbol": symbol,
+                    "timeframe": str(tr["timeframe"]),
+                    "status": f"LOCKED_{tr['status']}",
+                    "binary_decision": tr["decision"],
+                    "allow_trade": False,
+                    "entry_price_active": tr["entry_price"],
+                    "live_price": tr["last_price"],
+                    "structural_stop_loss": tr["current_sl"],
+                    "tp1_math": tr["tp1"],
+                    "tp2_math": tr["tp2"],
+                    "tp_max_math": tr["tp_max"],
+                    "locked_trade": tr,
+                    "lifecycle_event": None,
+                    "twelvedata_credit_used": False,
+                    "alert_sent": False,
+                }
+
+            ev_res = await self.evaluate_active_trade_tick(
+                symbol=symbol, live_px=live_px, send_alerts=send_alerts
+            )
+            if ev_res.get("locked"):
+                tr = ev_res["trade"]
+                return {
+                    "symbol": symbol,
+                    "timeframe": str(tr["timeframe"]),
+                    "status": f"LOCKED_{tr['status']}",
+                    "binary_decision": tr["decision"],
+                    "allow_trade": False,
+                    "entry_price_active": tr["entry_price"],
+                    "live_price": live_px,
+                    "structural_stop_loss": tr["current_sl"],
+                    "tp1_math": tr["tp1"],
+                    "tp2_math": tr["tp2"],
+                    "tp_max_math": tr["tp_max"],
+                    "locked_trade": tr,
+                    "lifecycle_event": ev_res.get("event"),
+                    "twelvedata_credit_used": False,
+                    "alert_sent": False,
+                }
+            # If the trade just closed (TP Max / SL / BE+ / Batal), return cleanly and allow fresh scan next tick!
+            return {
+                "symbol": symbol,
+                "timeframe": timeframe,
+                "status": f"CLOSED_{ev_res.get('event')}",
+                "binary_decision": "HARD_NO_TRADE",
+                "allow_trade": False,
+                "live_price": live_px,
+                "lifecycle_event": ev_res.get("event"),
+                "twelvedata_credit_used": False,
+                "alert_sent": False,
+            }
 
         use_rt = realtime_tick and hasattr(self._service, "get_realtime_quant_snapshot")
         if use_rt:
@@ -743,6 +1128,12 @@ class AutoScannerService:
                         tg_res = await self.send_telegram_message(msg)
                         if tg_res.get("sent"):
                             self._last_alerted[dedup_key] = (closed_bar_time, direction)
+                            self._lock_trade_from_signal(
+                                symbol=symbol,
+                                timeframe=timeframe,
+                                decision=final_decision,
+                                quant_rep=trig_rep,
+                            )
                             self._alerts_sent += 1
                             alert_sent = True
         elif realtime_tick:
@@ -866,7 +1257,7 @@ class AutoScannerService:
             return self.get_status()
 
     def get_status(self) -> dict[str, Any]:
-        """Return compact scanner health, schedule, runtime config, and latest scan results."""
+        """Return compact scanner health, schedule, active locked trades, and latest scan results."""
         token, chat_id = get_telegram_config()
         active_signals = [
             item
@@ -902,6 +1293,9 @@ class AutoScannerService:
             "last_error": self._last_error,
             "active_signals_count": len(active_signals),
             "active_signals": active_signals,
+            "locked_trades_count": len(self._active_trades),
+            "locked_trades": {k: dict(v) for k, v in self._active_trades.items()},
+            "trade_history": list(self._trade_history[:10]),
             "latest_results": self._latest_results,
         }
 

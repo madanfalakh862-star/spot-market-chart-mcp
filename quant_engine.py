@@ -889,16 +889,38 @@ def compute_market_structure(
         else None
     )
 
-    # Nearest Support and Resistance levels & distance in ATR units
-    support_levels = [s["price"] for s in swing_lows if s["price"] < last_close]
-    if pivot_s1 < last_close:
-        support_levels.append(pivot_s1)
-    nearest_support = max(support_levels) if support_levels else min(lows[-min(50, n) :])
+    # Structural Support & Resistance Walls (fractal swings + broken BOS S/R flips; pivots only as fallback)
+    support_candidates = [float(s["price"]) for s in swing_lows if float(s["price"]) < last_close]
+    if (
+        latest_event.get("direction") == "BULLISH"
+        and latest_event.get("broken_level") is not None
+        and float(latest_event["broken_level"]) < last_close
+    ):
+        support_candidates.append(float(latest_event["broken_level"]))
+    if not support_candidates and pivot_s1 < last_close:
+        support_candidates.append(float(pivot_s1))
+    support_candidates.sort(reverse=True)
+    support_walls: list[float] = []
+    for lvl in support_candidates:
+        if not support_walls or abs(support_walls[-1] - lvl) >= 0.40 * max(atr_safe, 1e-9):
+            support_walls.append(_safe_round(lvl, price_dec) or lvl)
+    nearest_support = support_walls[0] if support_walls else min(lows[-min(50, n) :])
 
-    resistance_levels = [s["price"] for s in swing_highs if s["price"] > last_close]
-    if pivot_r1 > last_close:
-        resistance_levels.append(pivot_r1)
-    nearest_resistance = min(resistance_levels) if resistance_levels else max(highs[-min(50, n) :])
+    resistance_candidates = [float(s["price"]) for s in swing_highs if float(s["price"]) > last_close]
+    if (
+        latest_event.get("direction") == "BEARISH"
+        and latest_event.get("broken_level") is not None
+        and float(latest_event["broken_level"]) > last_close
+    ):
+        resistance_candidates.append(float(latest_event["broken_level"]))
+    if not resistance_candidates and pivot_r1 > last_close:
+        resistance_candidates.append(float(pivot_r1))
+    resistance_candidates.sort()
+    resistance_walls: list[float] = []
+    for lvl in resistance_candidates:
+        if not resistance_walls or abs(lvl - resistance_walls[-1]) >= 0.40 * max(atr_safe, 1e-9):
+            resistance_walls.append(_safe_round(lvl, price_dec) or lvl)
+    nearest_resistance = resistance_walls[0] if resistance_walls else max(highs[-min(50, n) :])
 
     dist_sup_atr = max(0.0, (last_close - nearest_support) / atr_safe) if atr_safe > 0 else 0.0
     dist_res_atr = max(0.0, (nearest_resistance - last_close) / atr_safe) if atr_safe > 0 else 0.0
@@ -908,6 +930,8 @@ def compute_market_structure(
         "latest_bos_choch": latest_event,
         "recent_swing_highs": swing_highs[-5:],
         "recent_swing_lows": swing_lows[-5:],
+        "support_walls": support_walls[:5],
+        "resistance_walls": resistance_walls[:5],
         "active_fvg_count": len(all_active_fvgs),
         "nearest_active_fvg": nearest_fvg,
         "nearest_bullish_fvg": active_bull_fvgs[-1] if active_bull_fvgs else None,
@@ -1057,12 +1081,10 @@ def _build_sniper_execution_plan(
     trade_gate_status: str,
     kalman_fair_value: float | None = None,
     garch_sigma_1bar: float | None = None,
+    symbol: str = "XAUUSD",
 ) -> dict[str, Any]:
-    """Build objective Wall-to-Wall ("Tembok ke Tembok") Entry Plan (MARKET_NOW vs LIMIT_PULLBACK)
-    and Origin-Wall + GARCH Rhythm SL (ZERO R:R dependence).
-
-    TP1, TP2, and TP Max are derived purely by `compute_math_tp_targets` from opposing structural walls
-    + Monte Carlo first-passage MFE quantiles + GARCH volatility cones + OU equilibrium.
+    """Build true SnR-to-SnR ('Tembok ke Tembok') Entry Plan (zero float entry ON SnR wall)
+    and Anti-Sweep Origin-Wall + GARCH Rhythm SL.
     """
     recent_w = min(12, len(highs))
     imp_high = max(highs[-recent_w:])
@@ -1070,67 +1092,109 @@ def _build_sniper_execution_plan(
     imp_mid = (imp_high + imp_low) / 2.0
 
     is_long = bias == "LONG"
+    is_btc = symbol.upper() == "BTCUSD"
     anchor_sources: list[tuple[float, str]] = []
     garch_noise = (
-        float(last_close) * float(garch_sigma_1bar) * 1.15
+        float(last_close) * float(garch_sigma_1bar) * 1.25
         if (garch_sigma_1bar is not None and garch_sigma_1bar > 0)
         else 0.0
     )
-    wall_buf = max(0.45 * atr_safe, min(1.20 * atr_safe, garch_noise))
+    min_buf_mult = 0.50 if is_btc else 0.65
+    wall_buf = max(min_buf_mult * atr_safe, min(1.30 * atr_safe, garch_noise))
+    sl_min_mult = 1.40 if is_btc else 1.55
+    sl_max_mult = 2.85 if is_btc else 3.10
+
+    bos = market_structure.get("latest_bos_choch") or {}
+    bos_dir = str(bos.get("direction") or "")
+    bos_lvl = bos.get("broken_level")
 
     if is_long:
-        if kalman_fair_value is not None and (last_close - 2.5 * atr_safe) <= kalman_fair_value <= (last_close + 0.5 * atr_safe):
-            anchor_sources.append((kalman_fair_value, "KALMAN_FAIR_VALUE"))
-        if ema21 is not None and (last_close - 3.0 * atr_safe) <= ema21 <= (last_close + 0.5 * atr_safe):
-            anchor_sources.append((ema21, "EMA21"))
         bull_fvg = market_structure.get("nearest_bullish_fvg")
-        if isinstance(bull_fvg, dict) and float(bull_fvg["high"]) <= last_close:
-            fvg_mid = (float(bull_fvg["low"]) + float(bull_fvg["high"])) / 2.0
-            if (last_close - fvg_mid) <= 3.5 * atr_safe:
-                anchor_sources.append((fvg_mid, "ACTIVE_BULLISH_FVG"))
-        if (last_close - 3.0 * atr_safe) <= imp_mid < last_close:
+        if isinstance(bull_fvg, dict):
+            fvg_top = float(bull_fvg["high"])
+            fvg_mid = (float(bull_fvg["low"]) + fvg_top) / 2.0
+            if (last_close - 2.8 * atr_safe) <= fvg_mid <= (last_close + 0.15 * atr_safe):
+                anchor_sources.append((min(last_close, fvg_top), "ACTIVE_BULLISH_FVG"))
+
+        for lvl in market_structure.get("support_walls") or []:
+            fl = float(lvl)
+            if (last_close - 2.8 * atr_safe) <= fl <= (last_close + 0.15 * atr_safe):
+                anchor_sources.append((fl, "TEMBOK_SUPPORT_SNR"))
+
+        if bos_dir == "BULLISH" and bos_lvl is not None:
+            bl = float(bos_lvl)
+            if (last_close - 2.5 * atr_safe) <= bl <= (last_close + 0.15 * atr_safe):
+                anchor_sources.append((bl, "BOS_SR_FLIP_SUPPORT"))
+
+        if ema21 is not None and (last_close - 2.5 * atr_safe) <= ema21 <= (last_close + 0.15 * atr_safe):
+            anchor_sources.append((ema21, "EMA21_DYNAMIC_SNR"))
+
+        if (last_close - 2.5 * atr_safe) <= imp_mid < last_close:
             anchor_sources.append((imp_mid, "IMPULSE_50PCT_FIB"))
 
         if anchor_sources:
-            anchor, anchor_label = min(anchor_sources, key=lambda x: abs(last_close - x[0]))
+            # Nearest real SnR Support/Demand wall at or below current close -> minimal float
+            anchor, anchor_label = max(anchor_sources, key=lambda x: x[0])
+        elif kalman_fair_value is not None and (last_close - 2.0 * atr_safe) <= kalman_fair_value <= last_close:
+            anchor = float(kalman_fair_value)
+            anchor_label = "KALMAN_FAIR_VALUE"
         else:
-            anchor = last_close - 0.50 * atr_safe
-            anchor_label = "ATR_PULLBACK_0.5"
+            anchor = last_close - 0.55 * atr_safe
+            anchor_label = "ATR_PULLBACK_WALL"
 
-        dist_to_fv_atr = (last_close - anchor) / atr_safe
-        zone_high = min(last_close, anchor + 0.25 * atr_safe)
-        zone_low = min(zone_high, anchor - 0.25 * atr_safe)
+        dist_to_wall_atr = (last_close - anchor) / atr_safe
+        zone_high = min(last_close, anchor + 0.20 * atr_safe)
+        zone_low = min(zone_high, anchor - 0.20 * atr_safe)
         preferred_entry = (zone_low + zone_high) / 2.0
+
+        opp_walls_live = [
+            float(w) for w in (market_structure.get("resistance_walls") or []) if float(w) > last_close
+        ]
+        nr = market_structure.get("nearest_resistance")
+        if nr is not None and float(nr) > last_close:
+            opp_walls_live.append(float(nr))
+        live_headroom_atr = (
+            (min(opp_walls_live) - last_close) / atr_safe if opp_walls_live else 2.5
+        )
 
         if trade_gate_status.startswith("NO_TRADE"):
             recommended_entry_mode = "NO_ORDER"
             entry_active = preferred_entry
-        elif trade_gate_status == "CLEAR" and -0.50 <= dist_to_fv_atr <= 0.45:
+        elif trade_gate_status == "CLEAR" and -0.25 <= dist_to_wall_atr <= 0.40 and live_headroom_atr >= 0.90:
             recommended_entry_mode = "MARKET_NOW"
             entry_active = last_close
         else:
             recommended_entry_mode = "LIMIT_PULLBACK"
             entry_active = preferred_entry
 
-        sl_ref = min(entry_active, preferred_entry)
+        opp_walls_entry = [
+            float(w) for w in (market_structure.get("resistance_walls") or []) if float(w) > entry_active
+        ]
+        if nr is not None and float(nr) > entry_active:
+            opp_walls_entry.append(float(nr))
+        headroom_atr = (
+            (min(opp_walls_entry) - entry_active) / atr_safe if opp_walls_entry else 2.5
+        )
+
+        sl_ref = min(entry_active, anchor)
         origin_walls = [
             float(s["price"])
             for s in (market_structure.get("recent_swing_lows") or [])
-            if float(s["price"]) < sl_ref
+            if float(s["price"]) < (sl_ref - 0.15 * atr_safe)
         ]
-        ns = market_structure.get("nearest_support")
-        if ns is not None and float(ns) < sl_ref:
-            origin_walls.append(float(ns))
+        for lvl in market_structure.get("support_walls") or []:
+            if float(lvl) < (sl_ref - 0.15 * atr_safe):
+                origin_walls.append(float(lvl))
 
         if origin_walls:
             nearest_wall = max(origin_walls)
             raw_sl = nearest_wall - wall_buf
             sl_source = "TEMBOK_SUPPORT_PLUS_GARCH_BUFFER"
         else:
-            raw_sl = sl_ref - 1.85 * atr_safe
+            raw_sl = sl_ref - (1.85 if is_btc else 2.05) * atr_safe
             sl_source = "GARCH_ATR_RHYTHM_SL"
 
-        sl_dist = max(1.40 * atr_safe, min(3.00 * atr_safe, entry_active - raw_sl))
+        sl_dist = max(sl_min_mult * atr_safe, min(sl_max_mult * atr_safe, entry_active - raw_sl))
         structural_sl = entry_active - sl_dist
         tp1_safe = entry_active + 1.20 * atr_safe
         tp2_runner = entry_active + 2.40 * atr_safe
@@ -1138,58 +1202,92 @@ def _build_sniper_execution_plan(
         be_stop = entry_active + 0.08 * atr_safe
         invalidation = f"Cancel LONG setup if {timeframe} candle closes below {_safe_round(structural_sl, price_dec)}"
     else:
-        if kalman_fair_value is not None and (last_close - 0.5 * atr_safe) <= kalman_fair_value <= (last_close + 2.5 * atr_safe):
-            anchor_sources.append((kalman_fair_value, "KALMAN_FAIR_VALUE"))
-        if ema21 is not None and (last_close - 0.5 * atr_safe) <= ema21 <= (last_close + 3.0 * atr_safe):
-            anchor_sources.append((ema21, "EMA21"))
         bear_fvg = market_structure.get("nearest_bearish_fvg")
-        if isinstance(bear_fvg, dict) and float(bear_fvg["low"]) >= last_close:
-            fvg_mid = (float(bear_fvg["low"]) + float(bear_fvg["high"])) / 2.0
-            if (fvg_mid - last_close) <= 3.5 * atr_safe:
-                anchor_sources.append((fvg_mid, "ACTIVE_BEARISH_FVG"))
-        if last_close < imp_mid <= (last_close + 3.0 * atr_safe):
+        if isinstance(bear_fvg, dict):
+            fvg_bot = float(bear_fvg["low"])
+            fvg_mid = (fvg_bot + float(bear_fvg["high"])) / 2.0
+            if (last_close - 0.15 * atr_safe) <= fvg_mid <= (last_close + 2.8 * atr_safe):
+                anchor_sources.append((max(last_close, fvg_bot), "ACTIVE_BEARISH_FVG"))
+
+        for lvl in market_structure.get("resistance_walls") or []:
+            fl = float(lvl)
+            if (last_close - 0.15 * atr_safe) <= fl <= (last_close + 2.8 * atr_safe):
+                anchor_sources.append((fl, "TEMBOK_RESISTANCE_SNR"))
+
+        if bos_dir == "BEARISH" and bos_lvl is not None:
+            bl = float(bos_lvl)
+            if (last_close - 0.15 * atr_safe) <= bl <= (last_close + 2.5 * atr_safe):
+                anchor_sources.append((bl, "BOS_SR_FLIP_RESISTANCE"))
+
+        if ema21 is not None and (last_close - 0.15 * atr_safe) <= ema21 <= (last_close + 2.5 * atr_safe):
+            anchor_sources.append((ema21, "EMA21_DYNAMIC_SNR"))
+
+        if last_close < imp_mid <= (last_close + 2.5 * atr_safe):
             anchor_sources.append((imp_mid, "IMPULSE_50PCT_FIB"))
 
         if anchor_sources:
-            anchor, anchor_label = min(anchor_sources, key=lambda x: abs(x[0] - last_close))
+            # Nearest real SnR Resistance/Supply wall at or above current close -> minimal float
+            anchor, anchor_label = min(anchor_sources, key=lambda x: x[0])
+        elif kalman_fair_value is not None and last_close <= kalman_fair_value <= (last_close + 2.0 * atr_safe):
+            anchor = float(kalman_fair_value)
+            anchor_label = "KALMAN_FAIR_VALUE"
         else:
-            anchor = last_close + 0.50 * atr_safe
-            anchor_label = "ATR_PULLBACK_0.5"
+            anchor = last_close + 0.55 * atr_safe
+            anchor_label = "ATR_PULLBACK_WALL"
 
-        dist_to_fv_atr = (anchor - last_close) / atr_safe
-        zone_low = max(last_close, anchor - 0.25 * atr_safe)
-        zone_high = max(zone_low, anchor + 0.25 * atr_safe)
+        dist_to_wall_atr = (anchor - last_close) / atr_safe
+        zone_low = max(last_close, anchor - 0.20 * atr_safe)
+        zone_high = max(zone_low, anchor + 0.20 * atr_safe)
         preferred_entry = (zone_low + zone_high) / 2.0
+
+        opp_walls_live = [
+            float(w) for w in (market_structure.get("support_walls") or []) if float(w) < last_close
+        ]
+        ns = market_structure.get("nearest_support")
+        if ns is not None and float(ns) < last_close:
+            opp_walls_live.append(float(ns))
+        live_headroom_atr = (
+            (last_close - max(opp_walls_live)) / atr_safe if opp_walls_live else 2.5
+        )
 
         if trade_gate_status.startswith("NO_TRADE"):
             recommended_entry_mode = "NO_ORDER"
             entry_active = preferred_entry
-        elif trade_gate_status == "CLEAR" and -0.50 <= dist_to_fv_atr <= 0.45:
+        elif trade_gate_status == "CLEAR" and -0.25 <= dist_to_wall_atr <= 0.40 and live_headroom_atr >= 0.90:
             recommended_entry_mode = "MARKET_NOW"
             entry_active = last_close
         else:
             recommended_entry_mode = "LIMIT_PULLBACK"
             entry_active = preferred_entry
 
-        sl_ref = max(entry_active, preferred_entry)
+        opp_walls_entry = [
+            float(w) for w in (market_structure.get("support_walls") or []) if float(w) < entry_active
+        ]
+        if ns is not None and float(ns) < entry_active:
+            opp_walls_entry.append(float(ns))
+        headroom_atr = (
+            (entry_active - max(opp_walls_entry)) / atr_safe if opp_walls_entry else 2.5
+        )
+
+        sl_ref = max(entry_active, anchor)
         origin_walls = [
             float(s["price"])
             for s in (market_structure.get("recent_swing_highs") or [])
-            if float(s["price"]) > sl_ref
+            if float(s["price"]) > (sl_ref + 0.15 * atr_safe)
         ]
-        nr = market_structure.get("nearest_resistance")
-        if nr is not None and float(nr) > sl_ref:
-            origin_walls.append(float(nr))
+        for lvl in market_structure.get("resistance_walls") or []:
+            if float(lvl) > (sl_ref + 0.15 * atr_safe):
+                origin_walls.append(float(lvl))
 
         if origin_walls:
             nearest_wall = min(origin_walls)
             raw_sl = nearest_wall + wall_buf
             sl_source = "TEMBOK_RESISTANCE_PLUS_GARCH_BUFFER"
         else:
-            raw_sl = sl_ref + 1.85 * atr_safe
+            raw_sl = sl_ref + (1.85 if is_btc else 2.05) * atr_safe
             sl_source = "GARCH_ATR_RHYTHM_SL"
 
-        sl_dist = max(1.40 * atr_safe, min(3.00 * atr_safe, raw_sl - entry_active))
+        sl_dist = max(sl_min_mult * atr_safe, min(sl_max_mult * atr_safe, raw_sl - entry_active))
         structural_sl = entry_active + sl_dist
         tp1_safe = entry_active - 1.20 * atr_safe
         tp2_runner = entry_active - 2.40 * atr_safe
@@ -1200,7 +1298,8 @@ def _build_sniper_execution_plan(
     return {
         "order_type": recommended_entry_mode,
         "recommended_entry_mode": recommended_entry_mode,
-        "dist_to_fair_value_atr": _safe_round(dist_to_fv_atr, 2),
+        "dist_to_fair_value_atr": _safe_round(dist_to_wall_atr, 2),
+        "headroom_to_wall_atr": _safe_round(headroom_atr, 2),
         "bias": bias,
         "anchor_source": anchor_label,
         "entry_zone_low": _safe_round(zone_low, price_dec),
@@ -1241,16 +1340,9 @@ def _build_binary_decision(
     monte_carlo: dict[str, Any],
     max_full_sl_prob_pct: float = 48.0,
     recommended_entry_mode: str = "LIMIT_PULLBACK",
+    headroom_to_wall_atr: float | None = None,
 ) -> dict[str, Any]:
-    """Strict binary Heavy-Math Wall-to-Wall Signal Gate (ZERO R:R / ZERO EV profit veto).
-
-    Validates pure mathematical signal quality & SL wall survival:
-    - Directional conviction (60-formula score & confidence)
-    - Free of Volatility Shock (Trade Gate & GARCH)
-    - Kalman velocity aligned with rhythm
-    - Ornstein-Uhlenbeck free of extreme opposing snap-back
-    - Monte Carlo probability to reach Tembok 1 strictly dominates Origin SL wall risk (P(TP1) > P(SL), P(SL) <= 48%).
-    """
+    """Strict binary Heavy-Math Wall-to-Wall Signal Gate (ZERO R:R / ZERO EV profit veto)."""
     blockers: list[str] = []
     gate_status = str(trade_gate.get("status") or "CLEAR")
     if gate_status == "NO_TRADE_VOLATILITY_SHOCK":
@@ -1261,6 +1353,11 @@ def _build_binary_decision(
     if garch.get("garch_regime") == "VOLATILITY_SHOCK":
         blockers.append(
             f"GARCH(1,1) volatility shock active (expansion {garch.get('vol_expansion_ratio')}x >= 1.75x)."
+        )
+
+    if headroom_to_wall_atr is not None and headroom_to_wall_atr < 0.85:
+        blockers.append(
+            f"No SnR-to-SnR room: squeezed against opposing wall ({headroom_to_wall_atr:.2f}x ATR < 0.85x ATR)."
         )
 
     k_vel_atr = float(kalman.get("kalman_velocity_atr") or 0.0)
@@ -1751,7 +1848,7 @@ def compute_quant_analysis(
     )
     ou_info = compute_ornstein_uhlenbeck(closes=closes_np, price_dec=price_dec)
 
-    # Sniper Pullback Execution Plan & Anti-Sweep Minim-SL Levels (Kalman-anchored)
+    # Sniper Wall-to-Wall Execution Plan & Anti-Sweep Origin-Wall SL
     sniper_execution_plan = _build_sniper_execution_plan(
         timeframe=timeframe,
         bias=bias,
@@ -1765,6 +1862,7 @@ def compute_quant_analysis(
         trade_gate_status=trade_gate["status"],
         kalman_fair_value=kalman_info.get("kalman_fair_value"),
         garch_sigma_1bar=garch_raw.get("sigma_1bar_raw"),
+        symbol=symbol,
     )
 
     # 3,000-Path Math-Derived TP1 / TP2 / TP Max (Monte Carlo MFE + GARCH + OU + S/R Structure)
@@ -1840,6 +1938,7 @@ def compute_quant_analysis(
         ou=ou_info,
         monte_carlo=mc_info,
         recommended_entry_mode=str(sniper_execution_plan.get("recommended_entry_mode") or "LIMIT_PULLBACK"),
+        headroom_to_wall_atr=sniper_execution_plan.get("headroom_to_wall_atr"),
     )
     if not binary_decision["allow_trade"]:
         sniper_execution_plan["order_type"] = "NO_ORDER"

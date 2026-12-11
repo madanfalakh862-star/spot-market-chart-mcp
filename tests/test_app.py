@@ -1967,6 +1967,168 @@ async def test_live_5s_mt5_radar_zero_extra_credits_and_2tick_confirmation(
         assert s3["live_ticks"] == 3
         assert s3["alerts_sent"] == 1
         assert len(sent_alerts) == 1
+        assert s3["locked_trades_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_snr_wall_headroom_and_active_trade_lock_lifecycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify SnR-to-SnR headroom guard blocks crammed entries, Position Lock prevents spam across bars,
+    and live 5s ticks emit TP1/TP2/TP Max/BE+/SL/Cancel notifications and unlock automatically."""
+    from quant_engine import _build_binary_decision
+    from scanner import AutoScannerService
+    from telegram_bot import TelegramRemoteBot
+
+    # 1. SnR Headroom guard blocks when squeezed against opposing wall (<0.85 ATR)
+    squeezed = _build_binary_decision(
+        bias="SHORT",
+        trade_gate={"status": "CLEAR"},
+        kalman={"kalman_velocity_atr": -0.06},
+        garch={"garch_regime": "NORMAL", "vol_expansion_ratio": 1.0},
+        ou={"ou_regime": "TRENDING_NON_STATIONARY", "ou_zscore": -0.3, "half_life_bars": None},
+        monte_carlo={"prob_full_sl_pct": 30.0, "prob_hit_tp1_pct": 65.0, "expected_value_r": 0.35},
+        recommended_entry_mode="MARKET_NOW",
+        headroom_to_wall_atr=0.35,
+    )
+    assert squeezed["allow_trade"] is False
+    assert squeezed["decision"] == "HARD_NO_TRADE"
+    assert any("SnR-to-SnR" in b for b in squeezed["blockers"])
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "dummy-lock-token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "777555333")
+    sent_alerts: list[dict] = []
+
+    def tg_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        sent_alerts.append(body)
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": len(sent_alerts)}})
+
+    class _FakeLockSvc:
+        def __init__(self) -> None:
+            self.bar_t = 1797000000
+            self.quant_calls = 0
+
+        async def get_quant_analysis(self, symbol: str, timeframe: str = "H1", count: int = 300) -> dict:
+            self.quant_calls += 1
+            return {
+                "symbol": symbol,
+                "timeframe": timeframe,
+                "closed_bar_close": 3740.0,
+                "live_price": 3740.0,
+                "composite_score": -52.0,
+                "confidence_pct": 76.0,
+                "regime_mode": "TRENDING",
+                "trade_gate": {"status": "CLEAR"},
+                "binary_decision": {"decision": "EXECUTE_SHORT_LIMIT", "allow_trade": True, "blockers": []},
+                "candle_confirmation": {"closed_bar_time": self.bar_t},
+                "heavy_math": {
+                    "kalman_filter": {"trend_state": "BEARISH_DRIFT", "kalman_fair_value": 3748.0},
+                    "garch_volatility": {"garch_regime": "NORMAL", "sigma_1bar_pct": 0.25},
+                    "ornstein_uhlenbeck": {"half_life_bars": 22.0, "equilibrium_price": 3715.0},
+                    "monte_carlo_first_passage": {
+                        "prob_hit_tp1_pct": 64.0,
+                        "prob_hit_tp2_pct": 38.0,
+                        "prob_hit_tp_max_pct": 19.0,
+                        "prob_full_sl_pct": 34.0,
+                    },
+                },
+                "sniper_execution_plan": {
+                    "recommended_entry_mode": "LIMIT_PULLBACK",
+                    "anchor_source": "TEMBOK_RESISTANCE_SNR",
+                    "entry_zone_low": 3746.0,
+                    "entry_zone_high": 3750.0,
+                    "preferred_limit_entry": 3748.0,
+                    "entry_price_active": 3748.0,
+                    "structural_stop_loss": 3760.0,
+                    "structural_sl_atr_mult": 1.8,
+                    "tp1_math": 3732.0,
+                    "tp1_math_source": "TEMBOK_1_SR_FRONT_RUN",
+                    "break_even_stop_after_tp1": 3747.0,
+                    "tp2_math": 3720.0,
+                    "tp2_math_source": "TEMBOK_UTAMA_SWING_SR",
+                    "tp_max_math": 3705.0,
+                    "tp_max_math_source": "TEMBOK_AKHIR_OUTER_WALL",
+                },
+            }
+
+    svc = _FakeLockSvc()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(tg_handler)) as tg_client:
+        scanner = AutoScannerService(
+            service=svc,  # type: ignore[arg-type]
+            http_client=tg_client,
+            inter_symbol_delay_sec=0.0,
+            per_symbol_timeout_sec=10.0,
+        )
+        bot = TelegramRemoteBot(scanner=scanner, service=svc, http_client=tg_client)  # type: ignore[arg-type]
+
+        # A. Emit SELL LIMIT signal -> locks BTCUSD (using BTCUSD so market is always open 24/7)
+        st1 = await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
+        assert st1["alerts_sent"] == 1
+        assert st1["locked_trades_count"] == 1
+        assert st1["locked_trades"]["BTCUSD"]["status"] == "PENDING_LIMIT"
+        calls_after_lock = svc.quant_calls
+
+        # Even if closed_bar_time advances, scanner MUST NOT spam duplicate entry signal while locked!
+        svc.bar_t += 900
+        st2 = await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
+        assert st2["alerts_sent"] == 1
+        assert len(sent_alerts) == 1
+        assert svc.quant_calls == calls_after_lock  # skipped heavy entry scan while locked!
+        assert st2["latest_results"]["BTCUSD"]["status"] == "LOCKED_PENDING_LIMIT"
+
+        # B. Test LIMIT_FILLED -> TP1_HIT -> BE_HIT unlock lifecycle
+        ev_fill = await scanner.evaluate_active_trade_tick("BTCUSD", 3748.2, send_alerts=True)
+        assert ev_fill["event"] == "LIMIT_FILLED"
+        assert "LIMIT TERJEMPUT" in sent_alerts[-1]["text"]
+
+        ev_tp1 = await scanner.evaluate_active_trade_tick("BTCUSD", 3731.5, send_alerts=True)
+        assert ev_tp1["event"] == "TP1_HIT"
+        assert "TP1 SAFE KENA" in sent_alerts[-1]["text"]
+        assert ev_tp1["trade"]["current_sl"] == 3747.0
+
+        ev_be = await scanner.evaluate_active_trade_tick("BTCUSD", 3747.2, send_alerts=True)
+        assert ev_be["event"] == "BE_HIT"
+        assert ev_be["locked"] is False
+        assert "BREAK-EVEN+ EXIT" in sent_alerts[-1]["text"]
+        assert scanner.get_active_trades_summary()["active_count"] == 0
+
+        # C. Lock again -> test TP2_HIT -> TP_MAX_HIT unlock
+        await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
+        await scanner.evaluate_active_trade_tick("BTCUSD", 3748.0, send_alerts=True)  # fill
+        ev_tp2 = await scanner.evaluate_active_trade_tick("BTCUSD", 3719.0, send_alerts=True)
+        assert ev_tp2["event"] == "TP2_HIT"
+        assert "TP2 CORE KENA" in sent_alerts[-1]["text"]
+        ev_max = await scanner.evaluate_active_trade_tick("BTCUSD", 3704.0, send_alerts=True)
+        assert ev_max["event"] == "TP_MAX_HIT"
+        assert ev_max["locked"] is False
+        assert "TP MAX KENA (TEMBOK AKHIR)" in sent_alerts[-1]["text"]
+
+        # D. Lock again -> test SL_HIT before TP1 -> unlock
+        svc.bar_t += 900
+        await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
+        await scanner.evaluate_active_trade_tick("BTCUSD", 3748.0, send_alerts=True)  # fill
+        ev_sl = await scanner.evaluate_active_trade_tick("BTCUSD", 3761.0, send_alerts=True)
+        assert ev_sl["event"] == "SL_HIT"
+        assert ev_sl["locked"] is False
+        assert "STOP LOSS KENA" in sent_alerts[-1]["text"]
+
+        # E. Lock again -> test manual cancel button cb:cancel_trade:BTCUSD & cb:active_trades
+        svc.bar_t += 900
+        await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
+        assert scanner.get_active_trades_summary()["active_count"] == 1
+        r_act = await bot.process_update(
+            {"callback_query": {"id": "cqa", "data": "cb:active_trades", "message": {"message_id": 1, "chat": {"id": "777555333"}}}}
+        )
+        assert r_act["handled"] is True
+        r_can = await bot.process_update(
+            {"callback_query": {"id": "cqc", "data": "cb:cancel_trade:BTCUSD", "message": {"message_id": 1, "chat": {"id": "777555333"}}}}
+        )
+        assert r_can["cancelled"] is True
+        assert scanner.get_active_trades_summary()["active_count"] == 0
+
+        await scanner.stop()
+
 
 
 

@@ -284,3 +284,23 @@ async def api_scanner_test_telegram() -> dict[str, Any]:
     """Send a test notification to verify TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID."""
     return await auto_scanner.send_test_telegram()
 
+
+@app.get("/api/scanner/trades")
+async def api_scanner_trades() -> dict[str, Any]:
+    """Return currently locked active/pending signals and recent closed outcomes."""
+    return auto_scanner.get_active_trades_summary()
+
+
+@app.post("/api/scanner/trades/{symbol}/cancel")
+async def api_scanner_cancel_trade(
+    symbol: str,
+    notify_telegram: bool = Query(default=True),
+) -> dict[str, Any]:
+    """Manually cancel and unlock an active/pending signal for `symbol`."""
+    try:
+        return await auto_scanner.cancel_active_trade(
+            symbol=symbol, notify_telegram=notify_telegram
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
