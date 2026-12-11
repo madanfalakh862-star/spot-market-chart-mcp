@@ -325,6 +325,7 @@ class MarketDataService:
         self._owned_client: httpx.AsyncClient | None = None
         self.cache_ttl = float(cache_ttl)
         self._candle_cache: dict[tuple[str, str, int | None], dict[str, Any]] = {}
+        self._rt_bar_cache: dict[tuple[str, str], dict[str, Any]] = {}
         self._cache_locks: dict[tuple[str, str, int | None], asyncio.Lock] = {}
         self._td_key_cooldowns: dict[str, float] = {}
 
@@ -977,6 +978,146 @@ class MarketDataService:
         report["synced_with_live"] = candle_payload.get("synced_with_live", False)
         report["live_bid"] = candle_payload.get("live_bid")
         report["live_ask"] = candle_payload.get("live_ask")
+        return report
+
+    async def get_realtime_quant_snapshot(
+        self,
+        symbol: str,
+        timeframe: str = "M15",
+        count: int = 250,
+        include_live_bar: bool = True,
+    ) -> dict[str, Any]:
+        """MT5-style 5-second real-time quant snapshot reading shared chart cache in RAM + free live tick.
+
+        Quota guarantee:
+        - Between bar closes, consumes ZERO Twelve Data credits (reuses RAM chart bars + free Swissquote/Binance ticks).
+        - Only refreshes Twelve Data once after a new bar boundary closes (+35s offset) or if RAM cache is empty.
+        """
+        norm_symbol = normalize_symbol(symbol)
+        norm_tf = normalize_timeframe(timeframe)
+        lookback = min(max(int(count), 60), 1000)
+        tf_sec = TIMEFRAMES[norm_tf]["seconds"]
+        now_ts = int(time.time())
+        now_mono = time.monotonic()
+        cur_bar_ts = (now_ts // tf_sec) * tf_sec
+
+        rt_key = (norm_symbol, norm_tf)
+        rt_entry = self._rt_bar_cache.get(rt_key)
+        td_cache = self._candle_cache.get((norm_symbol, norm_tf, None))
+
+        # If Web Chart already fetched fresher bars into _candle_cache, adopt them for FREE!
+        if td_cache and td_cache.get("candles"):
+            td_fetched = float(td_cache.get("fetched_at") or 0.0)
+            if rt_entry is None or td_fetched > float(rt_entry.get("synced_mono") or 0.0):
+                base_bars = [dict(c) for c in td_cache["candles"][-(lookback + 2) :]]
+                rt_entry = {
+                    "candles": base_bars,
+                    "synced_bar_ts": cur_bar_ts,
+                    "synced_mono": td_fetched,
+                    "has_volume": any(float(c.get("volume", 0.0)) > 0.0 for c in base_bars),
+                    "source": "Shared Chart RAM Cache + Live Tick",
+                }
+                self._rt_bar_cache[rt_key] = rt_entry
+
+        is_td = SYMBOLS[norm_symbol]["candle_source"] == "twelvedata"
+        needs_bar_refresh = False
+        if rt_entry is None or len(rt_entry.get("candles") or []) < 60:
+            needs_bar_refresh = True
+        elif is_td:
+            # Refresh Twelve Data ONLY once per bar close (after +35s publication delay)
+            synced_bar = int(rt_entry.get("synced_bar_ts") or 0)
+            if cur_bar_ts > synced_bar and now_ts >= (cur_bar_ts + 35):
+                needs_bar_refresh = True
+        else:
+            # BTCUSD (Binance free): refresh klines every 30s
+            if (now_mono - float(rt_entry.get("synced_mono") or 0.0)) >= 30.0:
+                needs_bar_refresh = True
+
+        td_credit_used = False
+        if needs_bar_refresh:
+            payload = await self.get_candles(
+                norm_symbol, timeframe=norm_tf, count=lookback + 2
+            )
+            fresh_bars = [dict(c) for c in (payload.get("candles") or [])]
+            if not fresh_bars:
+                raise MarketDataError(
+                    f"No candles available for {norm_symbol} ({norm_tf}).", status_code=502
+                )
+            rt_entry = {
+                "candles": fresh_bars,
+                "synced_bar_ts": cur_bar_ts,
+                "synced_mono": time.monotonic(),
+                "has_volume": bool(payload.get("has_volume", False)),
+                "source": payload.get("source") or "Live Cache",
+            }
+            self._rt_bar_cache[rt_key] = rt_entry
+            td_credit_used = is_td and not bool(payload.get("cached", False))
+
+        # Fetch FREE live Bid/Ask/Mid quote (Swissquote or Binance = 0 Twelve Data credits!)
+        live_quote = await self.get_live_price(norm_symbol)
+        market_closed = bool(live_quote.get("market_closed", False))
+        live_mid = float(live_quote["mid"])
+
+        # Update or append the live forming bar in RAM (MT5-style real-time tick builder)
+        bars = [dict(c) for c in rt_entry["candles"]]
+        if not market_closed and bars:
+            last_bar = bars[-1]
+            last_t = int(last_bar["time"])
+            if last_t == cur_bar_ts:
+                last_bar["close"] = live_mid
+                last_bar["high"] = max(float(last_bar["high"]), live_mid)
+                last_bar["low"] = min(float(last_bar["low"]), live_mid)
+                rt_entry["candles"][-1] = dict(last_bar)
+            elif cur_bar_ts > last_t:
+                open_px = float(last_bar["close"])
+                new_bar = {
+                    "time": cur_bar_ts,
+                    "open": open_px,
+                    "high": max(open_px, live_mid),
+                    "low": min(open_px, live_mid),
+                    "close": live_mid,
+                    "volume": 0.0,
+                }
+                bars.append(new_bar)
+                rt_entry["candles"].append(dict(new_bar))
+                if len(rt_entry["candles"]) > lookback + 10:
+                    rt_entry["candles"] = rt_entry["candles"][-(lookback + 10) :]
+
+        if include_live_bar:
+            eval_bars = bars[-lookback:]
+            forming_bar = bars[-1] if bars else None
+            elapsed = max(0, now_ts - cur_bar_ts)
+            progress_pct = min(100.0, (elapsed / float(tf_sec)) * 100.0)
+            sec_to_close = max(0, (cur_bar_ts + tf_sec) - now_ts)
+        else:
+            eval_bars, forming_bar, progress_pct, sec_to_close = self._split_forming_candle(
+                bars, timeframe=norm_tf, market_closed=market_closed
+            )
+            if len(eval_bars) > lookback:
+                eval_bars = eval_bars[-lookback:]
+
+        decimals = SYMBOLS[norm_symbol]["decimals"]
+        report = compute_quant_analysis(
+            symbol=norm_symbol,
+            timeframe=norm_tf,
+            candles=eval_bars,
+            decimals=decimals,
+            forming_candle=forming_bar,
+            bar_progress_pct=progress_pct,
+            seconds_until_bar_close=sec_to_close,
+        )
+        if include_live_bar and isinstance(report.get("candle_confirmation"), dict):
+            report["candle_confirmation"]["evaluation_mode"] = "REALTIME_LIVE_5S"
+        report["source"] = "Shared Chart RAM Cache + Live Tick (0 Extra Credits)"
+        report["has_volume"] = rt_entry["has_volume"]
+        report["volume_type"] = "real" if rt_entry["has_volume"] else "none"
+        report["market_closed"] = market_closed
+        report["market_status"] = "CLOSED" if market_closed else "OPEN"
+        report["synced_with_live"] = not market_closed
+        report["live_price"] = live_mid
+        report["live_bid"] = live_quote.get("bid")
+        report["live_ask"] = live_quote.get("ask")
+        report["twelvedata_credit_used"] = td_credit_used
         return report
 
     async def get_multi_timeframe_analysis(self, symbol: str) -> dict[str, Any]:

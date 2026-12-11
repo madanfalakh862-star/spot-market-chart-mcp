@@ -46,6 +46,9 @@ def _wib_str(ts: int | float) -> str:
     return datetime.fromtimestamp(float(ts), tz=wib_tz).strftime("%Y-%m-%d %H:%M WIB")
 
 
+ALLOWED_SCAN_MODES = ("LIVE_5S", "CLOSED_BAR")
+
+
 def is_scanner_enabled() -> bool:
     raw = os.getenv("SCANNER_ENABLED", "true").strip().lower()
     return raw not in {"0", "false", "no", "off"}
@@ -54,6 +57,19 @@ def is_scanner_enabled() -> bool:
 def get_default_scanner_timeframe() -> str:
     raw = os.getenv("SCANNER_TIMEFRAME", "M15").strip().upper()
     return raw if raw in ALLOWED_SCAN_TIMEFRAMES else "M15"
+
+
+def get_default_scanner_mode() -> str:
+    raw = os.getenv("SCANNER_MODE", "LIVE_5S").strip().upper()
+    return raw if raw in ALLOWED_SCAN_MODES else "LIVE_5S"
+
+
+def get_scanner_poll_seconds() -> float:
+    try:
+        val = float(os.getenv("SCANNER_POLL_SECONDS", "5").strip())
+    except ValueError:
+        val = 5.0
+    return max(3.0, min(60.0, val))
 
 
 def get_default_scanner_symbols() -> list[str]:
@@ -115,15 +131,29 @@ def _seconds_until_next_h1_scan(now_ts: float | None = None, offset_sec: int = 6
 
 def _fmt_math_source(src: str | None) -> str:
     mapping = {
+        "TEMBOK_1_SR_FRONT_RUN": "Tembok 1 (S/R Front-Run)",
+        "OU_EQUILIBRIUM_MAGNET": "OU Equilibrium Magnet",
+        "MC_GARCH_RHYTHM_1": "Ritme MC + GARCH",
+        "TEMBOK_UTAMA_SWING_SR": "Tembok Utama (Swing/S-R)",
+        "MC_GARCH_RHYTHM_CORE": "Ritme Inti MC + GARCH",
+        "TEMBOK_AKHIR_OUTER_WALL": "Tembok Akhir (Outer Wall)",
+        "MC_P80_GARCH_VOL_CONE": "MC P80 + GARCH Cone",
         "MC_P62_GARCH_CONE": "MC P62 + GARCH",
         "MC_P62_OU_EQUILIBRIUM": "MC P62 + OU Eq",
         "MC_P62_SR_FRONT_RUN": "MC P62 + S/R Front-Run",
         "MC_MEDIAN_GARCH_CONE": "MC Median + GARCH",
         "MC_MEDIAN_STRUCTURAL_SR": "MC Median + S/R Struktur",
-        "MC_P80_GARCH_VOL_CONE": "MC P80 + GARCH Cone",
         "MC_P80_OUTER_SWING_CONE": "MC P80 + Outer Swing",
     }
     return mapping.get(str(src or ""), str(src or "NumPy Math"))
+
+
+def _fmt_delta(entry: Any, target: Any, price_dec: int = 2) -> str:
+    try:
+        diff = abs(float(target) - float(entry))
+        return f"{diff:.{price_dec}f}"
+    except (TypeError, ValueError):
+        return "-"
 
 
 def format_telegram_signal_message(
@@ -131,10 +161,10 @@ def format_telegram_signal_message(
     timeframe: str,
     decision: str,
     quant_h1: dict[str, Any],
-    sizing: dict[str, Any] | None,
-    htf_summary: dict[str, Any],
+    sizing: dict[str, Any] | None = None,
+    htf_summary: dict[str, Any] | None = None,
 ) -> str:
-    """Format a clean, mobile-friendly Telegram HTML institutional alert for an EXECUTE signal."""
+    """Format a pure Heavy-Math Telegram HTML signal card (Entry Area, SL, TP1/TP2/TP Max — no modal/RR clutter)."""
     is_long = "LONG" in decision
     is_now = decision.endswith("_NOW")
     badge = "🟢" if is_long else "🔴"
@@ -150,37 +180,48 @@ def format_telegram_signal_message(
     garch = hm.get("garch_volatility") or {}
     ou = hm.get("ornstein_uhlenbeck") or {}
     conf = quant_h1.get("candle_confirmation") or {}
+    htf_summary = htf_summary or {}
 
+    price_dec = int((SYMBOLS.get(symbol) or {}).get("decimals", 2))
     closed_ts = conf.get("closed_bar_time") or int(time.time())
     time_wib = _wib_str(closed_ts)
 
-    struct_sz = (sizing or {}).get("structural_sizing") or {}
-    bal_usd = (sizing or {}).get("account_balance_usd")
-    risk_usd = (sizing or {}).get("risk_amount_usd")
-    req_risk_pct = (sizing or {}).get("requested_risk_pct")
-
+    entry_active = sniper.get("entry_price_active", sniper.get("preferred_limit_entry"))
+    sl_val = sniper.get("structural_stop_loss")
     tp1_val = sniper.get("tp1_math", sniper.get("tp1_safe_1_1r"))
     tp2_val = sniper.get("tp2_math", sniper.get("take_profit_2r"))
     tpmax_val = sniper.get("tp_max_math", sniper.get("take_profit_3r"))
-    tp1_r = sniper.get("tp1_r_multiple", mc.get("tp1_r_multiple"))
-    tp2_r = sniper.get("tp2_r_multiple", mc.get("tp2_r_multiple"))
-    tpmax_r = sniper.get("tp_max_r_multiple", mc.get("tp_max_r_multiple"))
+
+    sl_pts = _fmt_delta(entry_active, sl_val, price_dec)
+    tp1_pts = _fmt_delta(entry_active, tp1_val, price_dec)
+    tp2_pts = _fmt_delta(entry_active, tp2_val, price_dec)
+    tpmax_pts = _fmt_delta(entry_active, tpmax_val, price_dec)
 
     tp1_src = _fmt_math_source(sniper.get("tp1_math_source"))
     tp2_src = _fmt_math_source(sniper.get("tp2_math_source"))
     tpmax_src = _fmt_math_source(sniper.get("tp_max_math_source"))
 
-    entry_active = sniper.get("entry_price_active", sniper.get("preferred_limit_entry"))
+    p_tp1 = mc.get("prob_hit_tp1_pct")
+    p_tp2 = mc.get("prob_hit_tp2_pct")
+    p_tpmax = mc.get("prob_hit_tp_max_pct")
+    p_sl = mc.get("prob_full_sl_pct")
+
     regime_mode = quant_h1.get("regime_mode", "ADAPTIVE")
     conf_pct = quant_h1.get("confidence_pct", 0.0)
 
+    eval_tag = (
+        "⚡ Live Radar 5d"
+        if str(conf.get("evaluation_mode") or "") == "REALTIME_LIVE_5S"
+        else "Closed Bar"
+    )
+
     lines = [
-        f"{badge} <b>QUANT BOT v4 · INSTITUTIONAL SIGNAL</b>",
-        f"Pair: <b>{symbol}</b> | TF: <b>{timeframe}</b> (Closed Bar)",
+        f"{badge} <b>QUANT BOT v4 · HEAVY-MATH SIGNAL</b>",
+        f"Pair: <b>{symbol}</b> | TF: <b>{timeframe}</b> ({eval_tag})",
         f"Aksi: <b>{action_txt}</b> (<code>{decision}</code>)",
         f"Waktu: <code>{time_wib}</code> | Regime: <code>{regime_mode}</code> ({conf_pct}%)",
         "",
-        "<b>🎯 Rencana Eksekusi Minim-SL (Math-Derived TP)</b>",
+        "<b>🎯 Area Entry &amp; SL (Anti-Sweep Heavy-Math)</b>",
     ]
 
     if is_now:
@@ -194,33 +235,19 @@ def format_telegram_signal_message(
         lines.append(
             f"• Zona Limit: <code>{sniper.get('entry_zone_low')} – {sniper.get('entry_zone_high')}</code> ({sniper.get('anchor_source')})"
         )
-        lines.append(f"• Preferred Limit: <code>{sniper.get('preferred_limit_entry')}</code>")
+        lines.append(f"• Titik Ideal Limit: <code>{sniper.get('preferred_limit_entry')}</code>")
 
     lines.extend(
         [
-            f"• SL Anti-Sweep: <code>{sniper.get('structural_stop_loss')}</code> ({sniper.get('structural_sl_atr_mult')}× ATR)",
-            f"• <b>TP1 Safe</b> (60% + BE+): <code>{tp1_val}</code> (~{tp1_r}R · {tp1_src})",
-            f"• Break-Even SL pasca TP1: <code>{sniper.get('break_even_stop_after_tp1')}</code>",
-            f"• <b>TP2 Core</b> (Sisa 40%): <code>{tp2_val}</code> (~{tp2_r}R · {tp2_src})",
-            f"• <b>TP Max</b> (Batas Statistik): <code>{tpmax_val}</code> (~{tpmax_r}R · {tpmax_src})",
+            f"• Area SL Anti-Sweep: <code>{sl_val}</code> (Jarak {sl_pts} · {sniper.get('structural_sl_atr_mult')}× ATR)",
+            "",
+            "<b>🚀 Target TP Murni Matematika Berat (Non-RR)</b>",
+            f"• <b>TP1 Safe</b>: <code>{tp1_val}</code> (+{tp1_pts} · Peluang <b>{p_tp1}%</b> · {tp1_src})",
+            f"• Geser SL ke BE+ pasca TP1: <code>{sniper.get('break_even_stop_after_tp1')}</code>",
+            f"• <b>TP2 Core</b>: <code>{tp2_val}</code> (+{tp2_pts} · Peluang <b>{p_tp2}%</b> · {tp2_src})",
+            f"• <b>TP Max</b> (Batas Statistik): <code>{tpmax_val}</code> (+{tpmax_pts} · Peluang <b>{p_tpmax}%</b> · {tpmax_src})",
         ]
     )
-
-    if struct_sz:
-        lines.extend(
-            [
-                "",
-                f"<b>💼 Ukuran Lot (Saldo ${bal_usd} · Risk {req_risk_pct}% = ${risk_usd})</b>",
-                f"• Total Lot: <code>{struct_sz.get('structural_standard_lots')}</code> lot",
-                f"• Scale-Out 60% di TP1: <code>{struct_sz.get('tp1_scale_out_lots_60pct')}</code> lot",
-                f"• Runner 40% ke TP2/Max: <code>{struct_sz.get('tp2_runner_lots_40pct')}</code> lot",
-            ]
-        )
-
-    ev_val = mc.get("expected_value_r")
-    ev_txt = f"{ev_val:+}R" if isinstance(ev_val, (int, float)) else "N/A"
-    p_tpmax = mc.get("prob_hit_tp_max_pct")
-    tpmax_prob_str = f" | TP Max: <b>{p_tpmax}%</b>" if p_tpmax is not None else ""
 
     htf_parts: list[str] = []
     for key, label in (("h1", "H1"), ("h4", "H4"), ("d1", "D1")):
@@ -236,12 +263,11 @@ def format_telegram_signal_message(
     lines.extend(
         [
             "",
-            "<b>🧮 Heavy-Math &amp; Probabilitas (3.000 Monte Carlo)</b>",
-            f"• TP1: <b>{mc.get('prob_hit_tp1_pct')}%</b> | TP2: <b>{mc.get('prob_hit_tp2_pct')}%</b>{tpmax_prob_str}",
-            f"• Full-SL: <b>{mc.get('prob_full_sl_pct')}%</b> | EV: <b>{ev_txt}</b>",
-            f"• Kalman: <code>{kalman.get('trend_state')}</code> (FV {kalman.get('kalman_fair_value')})",
-            f"• GARCH(1,1): <code>{garch.get('garch_regime')}</code> (1-bar σ {garch.get('sigma_1bar_pct')}%)",
-            f"• OU Half-Life: <code>{ou.get('half_life_bars')} bar</code> ({ou.get('ou_regime')})",
+            "<b>🧮 Verifikasi Heavy-Math (3.000 Monte Carlo)</b>",
+            f"• Peluang TP1: <b>{p_tp1}%</b> | Risiko SL: <b>{p_sl}%</b>",
+            f"• Kalman Filter: <code>{kalman.get('trend_state')}</code> (FV <code>{kalman.get('kalman_fair_value')}</code>)",
+            f"• GARCH(1,1): <code>{garch.get('garch_regime')}</code> (1-bar σ <code>{garch.get('sigma_1bar_pct')}%</code>)",
+            f"• OU Equilibrium: <code>{ou.get('equilibrium_price')}</code> (Half-Life <code>{ou.get('half_life_bars')} bar</code>)",
             f"• HTF Alignment: {htf_line}",
         ]
     )
@@ -273,7 +299,7 @@ def format_quant_report_telegram(
             timeframe=timeframe,
             decision=decision,
             quant_h1=report,
-            sizing=sizing,
+            sizing=None,
             htf_summary={},
         )
 
@@ -287,13 +313,11 @@ def format_quant_report_telegram(
     closed_ts = conf.get("closed_bar_time") or int(time.time())
     time_wib = _wib_str(closed_ts)
 
-    blockers = bdec.get("blockers") or ["Kondisi belum memenuhi standar Minim-SL."]
-    ev_val = mc.get("expected_value_r")
-    ev_txt = f"{ev_val:+}R" if isinstance(ev_val, (int, float)) else "N/A"
+    blockers = bdec.get("blockers") or ["Kondisi belum memenuhi kualitas Heavy-Math Minim-SL."]
 
     lines = [
         f"⏸️ <b>QUANT BOT v4 — {symbol} ({timeframe})</b>",
-        "Keputusan: <b>HARD_NO_TRADE (TAHAN / JANGAN MASUK)</b>",
+        "Keputusan: <b>HARD_NO_TRADE (TAHAN / BELUM LAYAK)</b>",
         f"Closed Bar: <code>{time_wib}</code> | Close: <code>{report.get('closed_bar_close')}</code>",
         f"Bias Mentah: <code>{report.get('bias')}</code> | Score: <code>{report.get('composite_score')}</code> ({report.get('confidence_pct')}%)",
         f"Regime: <code>{report.get('regime_mode')}</code> | Gate: <code>{(report.get('trade_gate') or {}).get('status')}</code>",
@@ -306,14 +330,15 @@ def format_quant_report_telegram(
     lines.extend(
         [
             "",
-            "<b>🧮 Pembacaan Heavy-Math Saat Ini:</b>",
-            f"• MC Prob: TP1 <b>{mc.get('prob_hit_tp1_pct')}%</b> | Full-SL <b>{mc.get('prob_full_sl_pct')}%</b> | EV <b>{ev_txt}</b>",
-            f"• Kalman: <code>{kalman.get('trend_state')}</code> (FV {kalman.get('kalman_fair_value')})",
-            f"• GARCH(1,1): <code>{garch.get('garch_regime')}</code> (1-bar σ {garch.get('sigma_1bar_pct')}%)",
-            f"• OU Half-Life: <code>{ou.get('half_life_bars')} bar</code> ({ou.get('ou_regime')})",
-            f"• Referensi Math TP1/TP2/Max: <code>{sniper.get('tp1_math')}</code> / <code>{sniper.get('tp2_math')}</code> / <code>{sniper.get('tp_max_math')}</code>",
+            "<b>🧮 Pembacaan Heavy-Math Saat Ini (3.000 Monte Carlo):</b>",
+            f"• Peluang TP1: <b>{mc.get('prob_hit_tp1_pct')}%</b> | TP2: <b>{mc.get('prob_hit_tp2_pct')}%</b> | TP Max: <b>{mc.get('prob_hit_tp_max_pct')}%</b>",
+            f"• Risiko SL: <b>{mc.get('prob_full_sl_pct')}%</b>",
+            f"• Kalman: <code>{kalman.get('trend_state')}</code> (FV <code>{kalman.get('kalman_fair_value')}</code>)",
+            f"• GARCH(1,1): <code>{garch.get('garch_regime')}</code> (1-bar σ <code>{garch.get('sigma_1bar_pct')}%</code>)",
+            f"• OU Equilibrium: <code>{ou.get('equilibrium_price')}</code> (Half-Life <code>{ou.get('half_life_bars')} bar</code>)",
+            f"• Referensi SL / TP1 / TP2 / TP Max: <code>{sniper.get('structural_stop_loss')}</code> | <code>{sniper.get('tp1_math')}</code> / <code>{sniper.get('tp2_math')}</code> / <code>{sniper.get('tp_max_math')}</code>",
             "",
-            "<i>Tetap flat sampai syarat Minim-SL &amp; Monte Carlo EV kembali hijau.</i>",
+            "<i>Tetap tahan dulu sampai probabilitas Heavy-Math kembali dominan &amp; aman dari SL.</i>",
         ]
     )
     return "\n".join(lines)
@@ -341,18 +366,22 @@ class AutoScannerService:
         self._running = False
         self._enabled = is_scanner_enabled()
         self._timeframe = get_default_scanner_timeframe()
+        self._scan_mode = get_default_scanner_mode()
+        self._poll_seconds = get_scanner_poll_seconds()
         self._active_symbols: list[str] = get_default_scanner_symbols()
         bal, risk = get_scanner_risk_config()
         self._account_balance = bal
         self._risk_pct = risk
 
         self._total_scans = 0
+        self._live_ticks = 0
         self._alerts_sent = 0
         self._last_scan_ts: float | None = None
         self._next_scan_ts: float | None = None
         self._last_error: str | None = None
         self._latest_results: dict[str, dict[str, Any]] = {}
         self._last_alerted: dict[tuple[str, str], tuple[int, str]] = {}
+        self._pending_confirm: dict[tuple[str, str], tuple[int, str, int]] = {}
 
     def _get_http(self) -> httpx.AsyncClient:
         if self._external_http is not None:
@@ -364,6 +393,14 @@ class AutoScannerService:
     @property
     def timeframe(self) -> str:
         return self._timeframe
+
+    @property
+    def scan_mode(self) -> str:
+        return self._scan_mode
+
+    @property
+    def poll_seconds(self) -> float:
+        return self._poll_seconds
 
     @property
     def active_symbols(self) -> list[str]:
@@ -407,12 +444,17 @@ class AutoScannerService:
             await self.start()
             if notify_telegram:
                 htf_txt = "H1 + H4" if self._timeframe == "M15" else "H4 + D1"
+                mode_txt = (
+                    f"⚡ LIVE {int(self._poll_seconds)} DETIK (RAM Chart + Live Tick · 0 Kredit Extra)"
+                    if self._scan_mode == "LIVE_5S"
+                    else f"🕐 CLOSED BAR ({self._timeframe})"
+                )
                 await self.send_telegram_message(
                     "🟢 <b>AUTO-SCANNER QUANT BOT v4 — AKTIF</b>\n"
-                    f"• Mode Scan: <b>{self._timeframe}</b> (Filter Wajib {htf_txt})\n"
+                    f"• Radar Mode: <b>{mode_txt}</b>\n"
+                    f"• Timeframe: <b>{self._timeframe}</b> (Filter HTF {htf_txt})\n"
                     f"• Pair Aktif: <code>{', '.join(self._active_symbols)}</code>\n"
-                    f"• Profil Risiko: Saldo <code>${self._account_balance:,.0f}</code> · Risk <code>{self._risk_pct:.2f}%</code>\n"
-                    "• Aturan: DIAM saat <code>HARD_NO_TRADE</code>, kirim sinyal saat <b>EXECUTE (NOW/LIMIT)</b>."
+                    "• Mesin: <b>Pure Heavy-Math Tembok-ke-Tembok</b> (SL &amp; TP1/TP2/TP Max tanpa R:R)."
                 )
         else:
             self._running = False
@@ -441,6 +483,16 @@ class AutoScannerService:
         self._schedule_changed.set()
         return self.get_status()
 
+    def set_scan_mode(self, mode: str) -> dict[str, Any]:
+        """Switch runtime scan mode between LIVE_5S (MT5-style 5s radar) and CLOSED_BAR."""
+        norm = str(mode or "").strip().upper()
+        if norm not in ALLOWED_SCAN_MODES:
+            raise ValueError(f"Scanner mode must be one of {ALLOWED_SCAN_MODES}, got '{mode}'.")
+        self._scan_mode = norm
+        self._pending_confirm.clear()
+        self._schedule_changed.set()
+        return self.get_status()
+
     def toggle_symbol(self, symbol: str) -> dict[str, Any]:
         """Toggle a symbol on/off in the active auto-scan list (keeps at least 1 symbol)."""
         sym = normalize_symbol(symbol)
@@ -464,7 +516,7 @@ class AutoScannerService:
         return self.get_status()
 
     def set_risk_profile(self, account_balance: float, risk_pct: float) -> dict[str, Any]:
-        """Update runtime account balance and risk percentage used in Telegram lot calculations."""
+        """Update runtime account balance and risk percentage used in API/MCP lot calculations."""
         if account_balance <= 0:
             raise ValueError("Account balance must be positive.")
         if risk_pct <= 0 or risk_pct > 25.0:
@@ -474,26 +526,36 @@ class AutoScannerService:
         return self.get_status()
 
     async def _run_loop(self) -> None:
-        """Sleep until each M15/H1 close, scan active pairs, and react immediately to schedule switches."""
+        """24/7 loop supporting MT5-style LIVE_5S radar (every 5s from RAM cache + free live ticks)
+        and classic CLOSED_BAR mode, reacting immediately to mode/TF switches without freezing.
+        """
         while self._running:
             try:
                 self._schedule_changed.clear()
-                sleep_sec = _seconds_until_next_scan(self._timeframe)
+                is_live = self._scan_mode == "LIVE_5S"
+                sleep_sec = (
+                    self._poll_seconds
+                    if is_live
+                    else _seconds_until_next_scan(self._timeframe)
+                )
                 self._next_scan_ts = time.time() + sleep_sec
                 try:
                     await asyncio.wait_for(self._schedule_changed.wait(), timeout=sleep_sec)
-                    # Schedule changed or stop requested -> loop immediately to recalculate
                     continue
                 except asyncio.TimeoutError:
                     pass
                 if not self._running:
                     break
-                await self.scan_once(timeframe=self._timeframe, send_alerts=True)
+                await self.scan_once(
+                    timeframe=self._timeframe,
+                    send_alerts=True,
+                    realtime_tick=is_live,
+                )
             except asyncio.CancelledError:
                 break
             except Exception as exc:  # pragma: no cover - defensive self-healing guard
                 self._last_error = f"{exc.__class__.__name__}: {exc}"
-                await asyncio.sleep(30.0)
+                await asyncio.sleep(10.0)
 
     async def send_telegram_message(
         self,
@@ -536,12 +598,18 @@ class AutoScannerService:
         """Send a test ping to verify Telegram Bot credentials."""
         now_wib = _wib_str(time.time())
         htf_txt = "H1 + H4" if self._timeframe == "M15" else "H4 + D1"
+        mode_txt = (
+            f"⚡ LIVE {int(self._poll_seconds)} DETIK (MT5 Style · 0 Kredit Extra)"
+            if self._scan_mode == "LIVE_5S"
+            else f"🕐 CLOSED BAR ({self._timeframe})"
+        )
         msg = (
             "✅ <b>Quant Bot v4 Auto-Scanner &amp; Remote Control Aktif!</b>\n"
             f"Waktu tes: <code>{now_wib}</code>\n"
-            f"• Mode scan aktif: <b>{self._timeframe}</b> (Filter Wajib {htf_txt})\n"
+            f"• Radar Mode: <b>{mode_txt}</b>\n"
+            f"• Timeframe: <b>{self._timeframe}</b> (Filter HTF {htf_txt})\n"
             f"• Pair dipantau: <code>{', '.join(self._active_symbols)}</code>\n"
-            "• Fitur: <b>Math-Derived TP1/TP2/TP Max</b> + <b>Entry NOW/LIMIT</b> + <b>Remote /menu</b>."
+            "• Fitur: <b>Tembok-ke-Tembok Heavy-Math SL &amp; TP Max (Non-RR)</b> + <b>Remote /menu</b>."
         )
         return await self.send_telegram_message(msg)
 
@@ -552,8 +620,9 @@ class AutoScannerService:
         send_alerts: bool,
         account_balance: float,
         risk_pct: float,
+        realtime_tick: bool = False,
     ) -> dict[str, Any]:
-        """Evaluate 1 symbol using two-stage quota-saving HTF + NumPy Heavy-Math gating."""
+        """Evaluate 1 symbol using two-stage quota-saving HTF + NumPy Heavy-Math Wall-to-Wall gating."""
         now_ts = int(time.time())
         if symbol != "BTCUSD":
             closed, reason = _is_fx_market_closed(symbol, now_ts, "LIVE")
@@ -565,12 +634,21 @@ class AutoScannerService:
                     "binary_decision": "HARD_NO_TRADE",
                     "allow_trade": False,
                     "reason": reason or "Market closed",
+                    "twelvedata_credit_used": False,
                     "alert_sent": False,
                 }
 
-        trig_rep = await self._service.get_quant_analysis(
-            symbol=symbol, timeframe=timeframe, count=300
-        )
+        use_rt = realtime_tick and hasattr(self._service, "get_realtime_quant_snapshot")
+        if use_rt:
+            trig_rep = await self._service.get_realtime_quant_snapshot(
+                symbol=symbol, timeframe=timeframe, count=250, include_live_bar=True
+            )
+        else:
+            trig_rep = await self._service.get_quant_analysis(
+                symbol=symbol, timeframe=timeframe, count=300
+            )
+        td_credit_used = bool(trig_rep.get("twelvedata_credit_used", not use_rt))
+
         trig_bin = trig_rep.get("binary_decision") or {}
         trig_allow = bool(trig_bin.get("allow_trade", False))
         decision = str(trig_bin.get("decision") or "HARD_NO_TRADE")
@@ -584,17 +662,27 @@ class AutoScannerService:
         htf_status = f"SKIPPED_{timeframe}_BLOCKED"
         htf_summary: dict[str, Any] = {}
         blockers = list(trig_bin.get("blockers") or [])
-        sizing: dict[str, Any] | None = None
         alert_sent = False
 
         # Stage 2: ONLY fetch HTF confirmation when trigger TF already passed NumPy Heavy-Math gate!
         if trig_allow:
             htf_pair = ("H1", "H4") if timeframe == "M15" else ("H4", "D1")
             htf1_tf, htf2_tf = htf_pair
-            htf1_rep = await self._service.get_quant_analysis(symbol=symbol, timeframe=htf1_tf, count=250)
-            if symbol != "BTCUSD" and self._inter_symbol_delay_sec > 0:
-                await asyncio.sleep(min(self._inter_symbol_delay_sec, 1.0))
-            htf2_rep = await self._service.get_quant_analysis(symbol=symbol, timeframe=htf2_tf, count=250)
+            if use_rt:
+                htf1_rep = await self._service.get_realtime_quant_snapshot(
+                    symbol=symbol, timeframe=htf1_tf, count=250, include_live_bar=False
+                )
+                if htf1_rep.get("twelvedata_credit_used") and symbol != "BTCUSD" and self._inter_symbol_delay_sec > 0:
+                    await asyncio.sleep(min(self._inter_symbol_delay_sec, 1.0))
+                htf2_rep = await self._service.get_realtime_quant_snapshot(
+                    symbol=symbol, timeframe=htf2_tf, count=250, include_live_bar=False
+                )
+                td_credit_used = td_credit_used or bool(htf1_rep.get("twelvedata_credit_used")) or bool(htf2_rep.get("twelvedata_credit_used"))
+            else:
+                htf1_rep = await self._service.get_quant_analysis(symbol=symbol, timeframe=htf1_tf, count=250)
+                if symbol != "BTCUSD" and self._inter_symbol_delay_sec > 0:
+                    await asyncio.sleep(min(self._inter_symbol_delay_sec, 1.0))
+                htf2_rep = await self._service.get_quant_analysis(symbol=symbol, timeframe=htf2_tf, count=250)
 
             trig_score = float(trig_rep.get("composite_score") or 0.0)
             htf1_score = float(htf1_rep.get("composite_score") or 0.0)
@@ -613,52 +701,53 @@ class AutoScannerService:
             if "NO_TRADE_VOLATILITY_SHOCK" in (htf1_gate, htf2_gate):
                 htf_status = "NO_TRADE_HTF_VOLATILITY_SHOCK"
                 blockers.append(f"{htf1_tf}/{htf2_tf} volatility shock active.")
-            elif htf1_conf < 25.0 and htf2_conf < 25.0:
-                htf_status = "NO_TRADE_HTF_NO_DIRECTION"
-                blockers.append(
-                    f"Both {htf1_tf} ({htf1_conf:.1f}%) and {htf2_tf} ({htf2_conf:.1f}%) confidence < 25%."
-                )
-            elif abs(htf1_score) >= 15.0 and abs(trig_score) >= 15.0 and (trig_score * htf1_score) < 0:
+            elif abs(htf1_score) >= 22.0 and abs(trig_score) >= 15.0 and (trig_score * htf1_score) < 0:
                 htf_status = f"WAIT_COUNTER_TREND_TO_{htf1_tf}"
-                blockers.append(f"{timeframe} ({trig_score:+.1f}) opposes {htf1_tf} ({htf1_score:+.1f}).")
-            elif (
-                timeframe == "M15"
-                and abs(htf2_score) >= 20.0
-                and abs(trig_score) >= 15.0
-                and (trig_score * htf2_score) < 0
-            ):
+                blockers.append(f"{timeframe} ({trig_score:+.1f}) opposes strong {htf1_tf} ({htf1_score:+.1f}).")
+            elif abs(htf2_score) >= 25.0 and abs(trig_score) >= 15.0 and (trig_score * htf2_score) < 0:
                 htf_status = f"WAIT_COUNTER_TREND_TO_{htf2_tf}"
-                blockers.append(f"{timeframe} ({trig_score:+.1f}) opposes {htf2_tf} ({htf2_score:+.1f}).")
+                blockers.append(f"{timeframe} ({trig_score:+.1f}) opposes strong {htf2_tf} ({htf2_score:+.1f}).")
             else:
-                htf_status = "ALIGNED_SWING_READY"
+                htf_status = (
+                    "WALL_TO_WALL_RANGE_READY"
+                    if (htf1_conf < 25.0 and htf2_conf < 25.0)
+                    else "ALIGNED_WALL_TO_WALL_READY"
+                )
                 final_allow = True
                 final_decision = decision
-                # Reuses cached 1000-bar data (0 extra Twelve Data credits!)
-                sizing = await self._service.calculate_position_size(
-                    symbol=symbol,
-                    account_balance=account_balance,
-                    risk_pct=risk_pct,
-                    timeframe=timeframe,
-                    strategy_mode="minim_sl",
-                )
 
                 if send_alerts:
                     dedup_key = (symbol, timeframe)
+                    direction = "LONG" if "LONG" in final_decision else "SHORT"
+                    should_fire = True
+                    if realtime_tick:
+                        # 2-tick (10s) anti-flash-wick stability confirmation in LIVE_5S mode
+                        prev_p = self._pending_confirm.get(dedup_key)
+                        if prev_p is not None and prev_p[0] == closed_bar_time and prev_p[1] == direction:
+                            new_cnt = prev_p[2] + 1
+                        else:
+                            new_cnt = 1
+                        self._pending_confirm[dedup_key] = (closed_bar_time, direction, new_cnt)
+                        should_fire = new_cnt >= 2
+
                     prev_alert = self._last_alerted.get(dedup_key)
-                    if prev_alert != (closed_bar_time, final_decision):
+                    if should_fire and prev_alert != (closed_bar_time, direction):
                         msg = format_telegram_signal_message(
                             symbol=symbol,
                             timeframe=timeframe,
                             decision=final_decision,
                             quant_h1=trig_rep,
-                            sizing=sizing,
+                            sizing=None,
                             htf_summary=htf_summary,
                         )
                         tg_res = await self.send_telegram_message(msg)
                         if tg_res.get("sent"):
-                            self._last_alerted[dedup_key] = (closed_bar_time, final_decision)
+                            self._last_alerted[dedup_key] = (closed_bar_time, direction)
                             self._alerts_sent += 1
                             alert_sent = True
+        elif realtime_tick:
+            # Reset pending confirmation if live signal vanished on this tick
+            self._pending_confirm.pop((symbol, timeframe), None)
 
         return {
             "symbol": symbol,
@@ -670,6 +759,7 @@ class AutoScannerService:
             "entry_price_active": sniper.get("entry_price_active") if final_allow else None,
             "closed_bar_time": closed_bar_time,
             "closed_bar_close": trig_rep.get("closed_bar_close"),
+            "live_price": trig_rep.get("live_price", trig_rep.get("closed_bar_close")),
             "composite_score": trig_rep.get("composite_score"),
             "confidence_pct": trig_rep.get("confidence_pct"),
             "kalman_state": kalman.get("trend_state"),
@@ -689,11 +779,7 @@ class AutoScannerService:
             "tp2_runner_2_0r": sniper.get("tp2_math", sniper.get("take_profit_2r")) if final_allow else None,
             "tp2_math": sniper.get("tp2_math") if final_allow else None,
             "tp_max_math": sniper.get("tp_max_math") if final_allow else None,
-            "structural_standard_lots": (
-                ((sizing or {}).get("structural_sizing") or {}).get("structural_standard_lots")
-                if final_allow
-                else None
-            ),
+            "twelvedata_credit_used": td_credit_used,
             "blockers": blockers,
             "alert_sent": alert_sent,
         }
@@ -703,6 +789,7 @@ class AutoScannerService:
         timeframe: str | None = None,
         send_alerts: bool = False,
         symbols: list[str] | None = None,
+        realtime_tick: bool = False,
     ) -> dict[str, Any]:
         """Run one paced, timeout-protected scan across active (or requested) pairs."""
         norm_tf = normalize_timeframe(timeframe or self._timeframe)
@@ -720,6 +807,7 @@ class AutoScannerService:
                             send_alerts=send_alerts,
                             account_balance=bal,
                             risk_pct=risk,
+                            realtime_tick=realtime_tick,
                         ),
                         timeout=self._per_symbol_timeout_sec,
                     )
@@ -730,6 +818,7 @@ class AutoScannerService:
                         "status": "TIMEOUT_FAIL_CLOSED",
                         "binary_decision": "HARD_NO_TRADE",
                         "allow_trade": False,
+                        "twelvedata_credit_used": False,
                         "blockers": [f"Scan timed out after {self._per_symbol_timeout_sec:.0f}s."],
                         "alert_sent": False,
                     }
@@ -741,6 +830,7 @@ class AutoScannerService:
                         "status": "DATA_ERROR_FAIL_CLOSED",
                         "binary_decision": "HARD_NO_TRADE",
                         "allow_trade": False,
+                        "twelvedata_credit_used": False,
                         "blockers": [detail],
                         "alert_sent": False,
                     }
@@ -751,16 +841,18 @@ class AutoScannerService:
                         "status": "ERROR_FAIL_CLOSED",
                         "binary_decision": "HARD_NO_TRADE",
                         "allow_trade": False,
+                        "twelvedata_credit_used": False,
                         "blockers": [f"{exc.__class__.__name__}: {exc}"],
                         "alert_sent": False,
                     }
 
                 results[sym] = item
-                # Pace requests to stay safely under Twelve Data's 8 req/min burst ceiling
+                # Pace ONLY when a real Twelve Data credit was actually spent (0 delay on RAM-cached 5s ticks!)
                 if (
                     idx < len(target_symbols) - 1
                     and sym != "BTCUSD"
                     and item.get("status") != "MARKET_CLOSED_SKIPPED"
+                    and item.get("twelvedata_credit_used", False)
                     and self._inter_symbol_delay_sec > 0
                 ):
                     await asyncio.sleep(self._inter_symbol_delay_sec)
@@ -768,6 +860,8 @@ class AutoScannerService:
             self._latest_results = results
             self._last_scan_ts = time.time()
             self._total_scans += 1
+            if realtime_tick:
+                self._live_ticks += 1
             self._last_error = None
             return self.get_status()
 
@@ -779,15 +873,21 @@ class AutoScannerService:
             for item in self._latest_results.values()
             if item.get("allow_trade") is True
         ]
-        sched_desc = (
-            "Every 15m at :00/:15/:30/:45 +35s UTC (strict closed M15 bar + mandatory H1/H4 gate; FX/Gold auto-skipped when closed; BTCUSD 24/7)"
-            if self._timeframe == "M15"
-            else "Hourly at HH:01:05 UTC (strict closed H1 bar + mandatory H4/D1 gate; FX/Gold auto-skipped when closed; BTCUSD 24/7)"
-        )
+        if self._scan_mode == "LIVE_5S":
+            sched_desc = (
+                f"Real-time MT5-style radar every {int(self._poll_seconds)}s from shared chart RAM cache + "
+                f"free Swissquote/Binance ticks (0 extra Twelve Data credits between {self._timeframe} closes)"
+            )
+        elif self._timeframe == "M15":
+            sched_desc = "Every 15m at :00/:15/:30/:45 +35s UTC (strict closed M15 bar + H1/H4 gate; FX/Gold auto-skipped when closed; BTCUSD 24/7)"
+        else:
+            sched_desc = "Hourly at HH:01:05 UTC (strict closed H1 bar + H4/D1 gate; FX/Gold auto-skipped when closed; BTCUSD 24/7)"
         return {
             "engine_version": "quant_bot_v4_numpy_minim_sl",
             "scanner_enabled": self._enabled,
             "scanner_running": bool(self._running and self._task is not None and not self._task.done()),
+            "scan_mode": self._scan_mode,
+            "poll_seconds": self._poll_seconds,
             "scan_timeframe": self._timeframe,
             "active_symbols": list(self._active_symbols),
             "account_balance_usd": self._account_balance,
@@ -795,6 +895,7 @@ class AutoScannerService:
             "telegram_configured": bool(token and chat_id),
             "schedule": sched_desc,
             "total_scans": self._total_scans,
+            "live_ticks": self._live_ticks,
             "alerts_sent": self._alerts_sent,
             "last_scan_iso": _iso_utc(self._last_scan_ts),
             "next_scan_iso": _iso_utc(self._next_scan_ts),

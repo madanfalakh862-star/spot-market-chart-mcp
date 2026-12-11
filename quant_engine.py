@@ -1056,11 +1056,13 @@ def _build_sniper_execution_plan(
     price_dec: int,
     trade_gate_status: str,
     kalman_fair_value: float | None = None,
+    garch_sigma_1bar: float | None = None,
 ) -> dict[str, Any]:
-    """Build objective Entry Plan (MARKET_NOW vs LIMIT_PULLBACK) + Anti-Sweep Minim-SL Plan.
+    """Build objective Wall-to-Wall ("Tembok ke Tembok") Entry Plan (MARKET_NOW vs LIMIT_PULLBACK)
+    and Origin-Wall + GARCH Rhythm SL (ZERO R:R dependence).
 
-    TP1, TP2, and TP Max are subsequently derived by `compute_math_tp_targets` from Monte Carlo
-    first-passage MFE quantiles + GARCH(1,1) volatility cones + OU equilibrium + S/R structure.
+    TP1, TP2, and TP Max are derived purely by `compute_math_tp_targets` from opposing structural walls
+    + Monte Carlo first-passage MFE quantiles + GARCH volatility cones + OU equilibrium.
     """
     recent_w = min(12, len(highs))
     imp_high = max(highs[-recent_w:])
@@ -1069,6 +1071,12 @@ def _build_sniper_execution_plan(
 
     is_long = bias == "LONG"
     anchor_sources: list[tuple[float, str]] = []
+    garch_noise = (
+        float(last_close) * float(garch_sigma_1bar) * 1.15
+        if (garch_sigma_1bar is not None and garch_sigma_1bar > 0)
+        else 0.0
+    )
+    wall_buf = max(0.45 * atr_safe, min(1.20 * atr_safe, garch_noise))
 
     if is_long:
         if kalman_fair_value is not None and (last_close - 2.5 * atr_safe) <= kalman_fair_value <= (last_close + 0.5 * atr_safe):
@@ -1105,25 +1113,29 @@ def _build_sniper_execution_plan(
             entry_active = preferred_entry
 
         sl_ref = min(entry_active, preferred_entry)
-        swing_lows = [
+        origin_walls = [
             float(s["price"])
             for s in (market_structure.get("recent_swing_lows") or [])
             if float(s["price"]) < sl_ref
         ]
-        if swing_lows:
-            nearest_sl_swing = max(swing_lows)
-            raw_sl = nearest_sl_swing - 0.50 * atr_safe
-            sl_source = "SWING_LOW_PLUS_0.5_ATR_ANTISWEEP"
-        else:
-            raw_sl = sl_ref - 2.20 * atr_safe
-            sl_source = "MINIM_SL_2.2_ATR_ANTISWEEP"
+        ns = market_structure.get("nearest_support")
+        if ns is not None and float(ns) < sl_ref:
+            origin_walls.append(float(ns))
 
-        sl_dist = max(2.00 * atr_safe, min(3.20 * atr_safe, entry_active - raw_sl))
+        if origin_walls:
+            nearest_wall = max(origin_walls)
+            raw_sl = nearest_wall - wall_buf
+            sl_source = "TEMBOK_SUPPORT_PLUS_GARCH_BUFFER"
+        else:
+            raw_sl = sl_ref - 1.85 * atr_safe
+            sl_source = "GARCH_ATR_RHYTHM_SL"
+
+        sl_dist = max(1.40 * atr_safe, min(3.00 * atr_safe, entry_active - raw_sl))
         structural_sl = entry_active - sl_dist
-        tp1_safe = entry_active + 1.10 * sl_dist
-        tp2_runner = entry_active + 2.00 * sl_dist
-        tp_3r = entry_active + 3.00 * sl_dist
-        be_stop = entry_active + 0.05 * sl_dist
+        tp1_safe = entry_active + 1.20 * atr_safe
+        tp2_runner = entry_active + 2.40 * atr_safe
+        tp_3r = entry_active + 3.80 * atr_safe
+        be_stop = entry_active + 0.08 * atr_safe
         invalidation = f"Cancel LONG setup if {timeframe} candle closes below {_safe_round(structural_sl, price_dec)}"
     else:
         if kalman_fair_value is not None and (last_close - 0.5 * atr_safe) <= kalman_fair_value <= (last_close + 2.5 * atr_safe):
@@ -1160,25 +1172,29 @@ def _build_sniper_execution_plan(
             entry_active = preferred_entry
 
         sl_ref = max(entry_active, preferred_entry)
-        swing_highs = [
+        origin_walls = [
             float(s["price"])
             for s in (market_structure.get("recent_swing_highs") or [])
             if float(s["price"]) > sl_ref
         ]
-        if swing_highs:
-            nearest_sh_swing = min(swing_highs)
-            raw_sl = nearest_sh_swing + 0.50 * atr_safe
-            sl_source = "SWING_HIGH_PLUS_0.5_ATR_ANTISWEEP"
-        else:
-            raw_sl = sl_ref + 2.20 * atr_safe
-            sl_source = "MINIM_SL_2.2_ATR_ANTISWEEP"
+        nr = market_structure.get("nearest_resistance")
+        if nr is not None and float(nr) > sl_ref:
+            origin_walls.append(float(nr))
 
-        sl_dist = max(2.00 * atr_safe, min(3.20 * atr_safe, raw_sl - entry_active))
+        if origin_walls:
+            nearest_wall = min(origin_walls)
+            raw_sl = nearest_wall + wall_buf
+            sl_source = "TEMBOK_RESISTANCE_PLUS_GARCH_BUFFER"
+        else:
+            raw_sl = sl_ref + 1.85 * atr_safe
+            sl_source = "GARCH_ATR_RHYTHM_SL"
+
+        sl_dist = max(1.40 * atr_safe, min(3.00 * atr_safe, raw_sl - entry_active))
         structural_sl = entry_active + sl_dist
-        tp1_safe = entry_active - 1.10 * sl_dist
-        tp2_runner = entry_active - 2.00 * sl_dist
-        tp_3r = entry_active - 3.00 * sl_dist
-        be_stop = entry_active - 0.05 * sl_dist
+        tp1_safe = entry_active - 1.20 * atr_safe
+        tp2_runner = entry_active - 2.40 * atr_safe
+        tp_3r = entry_active - 3.80 * atr_safe
+        be_stop = entry_active - 0.08 * atr_safe
         invalidation = f"Cancel SHORT setup if {timeframe} candle closes above {_safe_round(structural_sl, price_dec)}"
 
     return {
@@ -1195,23 +1211,23 @@ def _build_sniper_execution_plan(
         "structural_sl_distance": _safe_round(sl_dist, price_dec + 1),
         "structural_sl_atr_mult": _safe_round(sl_dist / atr_safe, 2),
         "structural_sl_source": sl_source,
-        "tp_derivation_mode": "NUMPY_MATH_STRUCTURAL",
+        "tp_derivation_mode": "NUMPY_MATH_WALL_TO_WALL",
         "tp1_safe_1_1r": _safe_round(tp1_safe, price_dec),
         "tp1_math": _safe_round(tp1_safe, price_dec),
-        "tp1_r_multiple": 1.10,
+        "tp1_r_multiple": _safe_round(abs(tp1_safe - entry_active) / sl_dist, 2),
         "tp1_math_source": "BASELINE_ATR",
         "tp1_scale_out_pct": 60,
         "break_even_stop_after_tp1": _safe_round(be_stop, price_dec),
         "take_profit_2r": _safe_round(tp2_runner, price_dec),
         "tp2_math": _safe_round(tp2_runner, price_dec),
-        "tp2_r_multiple": 2.00,
+        "tp2_r_multiple": _safe_round(abs(tp2_runner - entry_active) / sl_dist, 2),
         "tp2_math_source": "BASELINE_ATR",
         "tp2_runner_pct": 40,
         "take_profit_3r": _safe_round(tp_3r, price_dec),
         "tp_max_math": _safe_round(tp_3r, price_dec),
-        "tp_max_r_multiple": 3.00,
+        "tp_max_r_multiple": _safe_round(abs(tp_3r - entry_active) / sl_dist, 2),
         "tp_max_math_source": "BASELINE_ATR",
-        "management_rule": "At TP1 (Math Safe), bank 60% profit and move remaining 40% SL to break_even_stop_after_tp1 (0% full-SL risk); trail runner toward TP2 / TP Max.",
+        "management_rule": "At TP1 (Tembok 1), secure partial profit and move SL to break-even; follow math rhythm toward TP2 (Tembok Utama) & TP Max (Tembok Akhir).",
         "invalidation_rule": invalidation,
     }
 
@@ -1223,11 +1239,18 @@ def _build_binary_decision(
     garch: dict[str, Any],
     ou: dict[str, Any],
     monte_carlo: dict[str, Any],
-    max_full_sl_prob_pct: float = 42.0,
-    min_ev_r: float = 0.10,
+    max_full_sl_prob_pct: float = 48.0,
     recommended_entry_mode: str = "LIMIT_PULLBACK",
 ) -> dict[str, Any]:
-    """Strict binary quantitative verdict (EXECUTE_*_NOW / EXECUTE_*_LIMIT vs HARD_NO_TRADE)."""
+    """Strict binary Heavy-Math Wall-to-Wall Signal Gate (ZERO R:R / ZERO EV profit veto).
+
+    Validates pure mathematical signal quality & SL wall survival:
+    - Directional conviction (60-formula score & confidence)
+    - Free of Volatility Shock (Trade Gate & GARCH)
+    - Kalman velocity aligned with rhythm
+    - Ornstein-Uhlenbeck free of extreme opposing snap-back
+    - Monte Carlo probability to reach Tembok 1 strictly dominates Origin SL wall risk (P(TP1) > P(SL), P(SL) <= 48%).
+    """
     blockers: list[str] = []
     gate_status = str(trade_gate.get("status") or "CLEAR")
     if gate_status == "NO_TRADE_VOLATILITY_SHOCK":
@@ -1263,11 +1286,11 @@ def _build_binary_decision(
 
     if p_sl > max_full_sl_prob_pct:
         blockers.append(
-            f"Monte Carlo full-SL probability {p_sl:.1f}% exceeds Minim-SL ceiling ({max_full_sl_prob_pct:.0f}%)."
+            f"Monte Carlo SL wall risk {p_sl:.1f}% exceeds safety ceiling ({max_full_sl_prob_pct:.0f}%)."
         )
-    if ev_r < min_ev_r:
+    if p_tp1 <= p_sl:
         blockers.append(
-            f"Monte Carlo Expected Value ({ev_r:+.3f}R) below institutional threshold (+{min_ev_r:.2f}R)."
+            f"Monte Carlo Tembok 1 probability ({p_tp1:.1f}%) does not dominate SL wall risk ({p_sl:.1f}%)."
         )
 
     if blockers:
@@ -1741,6 +1764,7 @@ def compute_quant_analysis(
         price_dec=price_dec,
         trade_gate_status=trade_gate["status"],
         kalman_fair_value=kalman_info.get("kalman_fair_value"),
+        garch_sigma_1bar=garch_raw.get("sigma_1bar_raw"),
     )
 
     # 3,000-Path Math-Derived TP1 / TP2 / TP Max (Monte Carlo MFE + GARCH + OU + S/R Structure)

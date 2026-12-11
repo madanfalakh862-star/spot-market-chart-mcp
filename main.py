@@ -67,6 +67,7 @@ async def health_check() -> dict[str, Any]:
         "mcp_endpoint": "/ai/mcp",
         "twelvedata_configured": bool(get_twelvedata_api_key()),
         "scanner_running": scanner_status["scanner_running"],
+        "scanner_mode": scanner_status["scan_mode"],
         "scanner_timeframe": scanner_status["scan_timeframe"],
         "telegram_configured": bool(tg_token and tg_chat),
         "telegram_remote_running": tg_remote["polling_running"],
@@ -239,14 +240,17 @@ async def api_scanner_toggle(
 @app.post("/api/scanner/config")
 async def api_scanner_config(
     timeframe: str | None = Query(default=None),
+    mode: str | None = Query(default=None),
     symbols: str | None = Query(default=None),
     account_balance: float | None = Query(default=None, gt=0),
     risk_pct: float | None = Query(default=None, gt=0, le=25.0),
 ) -> dict[str, Any]:
-    """Update runtime Auto-Scanner timeframe (M15/H1), active pairs, and risk profile."""
+    """Update runtime Auto-Scanner timeframe (M15/H1), mode (LIVE_5S/CLOSED_BAR), active pairs, and risk profile."""
     try:
         if timeframe is not None:
             auto_scanner.set_timeframe(timeframe)
+        if mode is not None:
+            auto_scanner.set_scan_mode(mode)
         if symbols is not None:
             parsed = [s.strip() for s in symbols.split(",") if s.strip()]
             auto_scanner.set_active_symbols(parsed)

@@ -1200,7 +1200,7 @@ async def test_fastmcp_streamable_http_end_to_end() -> None:
             assert "candle_confirmation" in quant_data
             assert quant_data["candle_confirmation"]["evaluation_mode"] == "STRICT_CLOSED_CANDLE"
             assert "sniper_execution_plan" in quant_data
-            assert quant_data["sniper_execution_plan"]["tp_derivation_mode"] == "NUMPY_MATH_STRUCTURAL"
+            assert quant_data["sniper_execution_plan"]["tp_derivation_mode"] == "NUMPY_MATH_WALL_TO_WALL"
             assert "tp_max_math" in quant_data["sniper_execution_plan"]
             assert "session_context" in quant_data
             assert "market_structure" in quant_data
@@ -1531,7 +1531,7 @@ def test_math_derived_tp_targets_and_now_vs_limit_classification() -> None:
     sniper = rep["sniper_execution_plan"]
     mc = rep["heavy_math"]["monte_carlo_first_passage"]
 
-    assert sniper["tp_derivation_mode"] == "NUMPY_MATH_STRUCTURAL"
+    assert sniper["tp_derivation_mode"] == "NUMPY_MATH_WALL_TO_WALL"
     assert sniper["tp1_math"] is not None
     assert sniper["tp2_math"] is not None
     assert sniper["tp_max_math"] is not None
@@ -1558,6 +1558,19 @@ def test_math_derived_tp_targets_and_now_vs_limit_classification() -> None:
     dec_lim = _build_binary_decision(**common_args, recommended_entry_mode="LIMIT_PULLBACK")
     assert dec_lim["allow_trade"] is True
     assert dec_lim["decision"] == "EXECUTE_LONG_LIMIT"
+
+    # Regression: pure Heavy-Math Wall-to-Wall dominance passes with ZERO EV/RR veto
+    prob_dom_args = dict(
+        bias="LONG",
+        trade_gate={"status": "WAIT_PULLBACK"},
+        kalman={"kalman_velocity_atr": 0.05},
+        garch={"garch_regime": "NORMAL", "vol_expansion_ratio": 1.0},
+        ou={"ou_regime": "MODERATE_MEAN_REVERSION", "ou_zscore": 0.4, "half_life_bars": 22.0},
+        monte_carlo={"prob_full_sl_pct": 41.0, "prob_hit_tp1_pct": 56.5, "expected_value_r": -0.04},
+    )
+    dec_prob = _build_binary_decision(**prob_dom_args, recommended_entry_mode="LIMIT_PULLBACK")
+    assert dec_prob["allow_trade"] is True
+    assert dec_prob["decision"] == "EXECUTE_LONG_LIMIT"
 
 
 @pytest.mark.asyncio
@@ -1699,7 +1712,7 @@ async def test_telegram_remote_bot_2way_menu_controls_and_security(
         )
         assert r_menu["handled"] is True
         assert api_calls[-1][0] == "sendMessage"
-        assert "QUANT BOT v4 — REMOTE CONTROL" in api_calls[-1][1]["text"]
+        assert "QUANT BOT v4 — HEAVY-MATH REMOTE" in api_calls[-1][1]["text"]
         assert "inline_keyboard" in api_calls[-1][1]["reply_markup"]
 
         # 3. Toggle TF M15 -> H1 via inline button
@@ -1727,14 +1740,7 @@ async def test_telegram_remote_bot_2way_menu_controls_and_security(
         )
         assert scanner.active_symbols == ["XAUUSD", "BTCUSD"]
 
-        # 5. Update balance & risk via /risk 2500 1.5
-        r_risk = await bot.process_update(
-            {"message": {"chat": {"id": 777555333}, "text": "/risk 2500 1.5"}}
-        )
-        assert r_risk["handled"] is True
-        assert scanner.risk_profile == (2500.0, 1.5)
-
-        # 6. Live prices button (0 Twelve Data credits)
+        # 5. Live prices button (0 Twelve Data credits)
         r_px = await bot.process_update(
             {
                 "callback_query": {
@@ -1747,7 +1753,7 @@ async def test_telegram_remote_bot_2way_menu_controls_and_security(
         assert r_px["handled"] is True
         assert "HARGA LIVE REAL-TIME" in api_calls[-1][1]["text"]
 
-        # 7. On-demand Quant analysis renders BUY SEKARANG + Math TP1/TP2/TP Max
+        # 6. On-demand Quant analysis renders BUY SEKARANG + pure Heavy-Math TP1/TP2/TP Max (no modal/RR)
         r_q = await bot.process_update(
             {
                 "callback_query": {
@@ -1765,9 +1771,11 @@ async def test_telegram_remote_bot_2way_menu_controls_and_security(
         assert "TP2 Core" in sent_text
         assert "TP Max" in sent_text
         assert "MC P80 + GARCH Cone" in sent_text
-        assert "$2500.0" in sent_text
+        assert "Ukuran Lot" not in sent_text
+        assert "Saldo $" not in sent_text
+        assert "~1.28R" not in sent_text
 
-        # 8. Scan Now via button
+        # 7. Scan Now via button
         r_sc = await bot.process_update(
             {
                 "callback_query": {
@@ -1780,6 +1788,185 @@ async def test_telegram_remote_bot_2way_menu_controls_and_security(
         assert r_sc["handled"] is True
         assert "HASIL SCAN LANGSUNG" in api_calls[-1][1]["text"]
 
+        # 8. Toggle radar mode LIVE_5S -> CLOSED_BAR -> LIVE_5S
+        assert scanner.scan_mode == "LIVE_5S"
+        r_m1 = await bot.process_update(
+            {
+                "callback_query": {
+                    "id": "cq6",
+                    "data": "cb:toggle_mode",
+                    "message": {"message_id": 1, "chat": {"id": 777555333}},
+                }
+            }
+        )
+        assert r_m1["handled"] is True
+        assert scanner.scan_mode == "CLOSED_BAR"
+
         await scanner.stop()
+
+
+@pytest.mark.asyncio
+async def test_live_5s_mt5_radar_zero_extra_credits_and_2tick_confirmation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify MT5-style 5-second radar uses 0 extra Twelve Data credits between bar closes and enforces 2-tick confirmation."""
+    from datetime import datetime, timezone
+    from scanner import AutoScannerService
+
+    monkeypatch.setenv("TWELVEDATA_API_KEY", "test-td-live5s")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "dummy-live5s-token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "777555333")
+
+    now_ts = int(time.time())
+    cur_m15_ts = (now_ts // 900) * 900
+    td_calls = {"count": 0}
+    sq_calls = {"count": 0}
+    live_prices = [3750.20, 3751.40, 3752.10, 3753.00]
+
+    # Build 160 clean M15 candles ending at cur_m15_ts (newest first as Twelve Data returns)
+    td_values = []
+    px = 3700.0
+    bars_asc = []
+    for i in range(160):
+        t = cur_m15_ts - (159 - i) * 900
+        o = px
+        c = o + 0.30
+        bars_asc.append((t, o, max(o, c) + 0.6, min(o, c) - 0.5, c))
+        px = c
+    for t, o, h, l, c in reversed(bars_asc):
+        dt_str = datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        td_values.append(
+            {"datetime": dt_str, "open": str(round(o, 2)), "high": str(round(h, 2)), "low": str(round(l, 2)), "close": str(round(c, 2))}
+        )
+
+    def data_handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        if "twelvedata" in host:
+            td_calls["count"] += 1
+            return httpx.Response(200, json={"status": "ok", "values": td_values})
+        if "swissquote" in host:
+            idx = min(sq_calls["count"], len(live_prices) - 1)
+            sq_calls["count"] += 1
+            mid = live_prices[idx]
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "topo": {"platform": "SwissquoteLtd"},
+                        "ts": now_ts * 1000,
+                        "spreadProfilePrices": [
+                            {"spreadProfile": "standard", "bid": mid - 0.15, "ask": mid + 0.15}
+                        ],
+                    }
+                ],
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(data_handler)) as data_client:
+        svc = MarketDataService(http_client=data_client, cache_ttl=1.0)
+        # Call 4 times inside the SAME M15 bar: Twelve Data must be hit ONLY ONCE (0 extra credits on ticks 2-4!)
+        snaps = []
+        for _ in range(4):
+            snap = await svc.get_realtime_quant_snapshot("XAUUSD", "M15", count=120, include_live_bar=True)
+            snaps.append(snap)
+
+        assert td_calls["count"] == 1
+        assert sq_calls["count"] >= 4
+        assert snaps[0]["candle_confirmation"]["evaluation_mode"] == "REALTIME_LIVE_5S"
+        assert snaps[0]["twelvedata_credit_used"] is True
+        assert snaps[1]["twelvedata_credit_used"] is False
+        assert snaps[2]["twelvedata_credit_used"] is False
+        assert snaps[3]["twelvedata_credit_used"] is False
+        assert snaps[3]["live_price"] == 3753.00
+
+    # Now verify 2-tick anti-flash-wick confirmation & zero-spam deduplication in LIVE_5S mode
+    sent_alerts: list[dict] = []
+
+    def tg_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        sent_alerts.append(body)
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": len(sent_alerts)}})
+
+    class _FakeLive5sSvc:
+        async def get_realtime_quant_snapshot(
+            self, symbol: str, timeframe: str = "M15", count: int = 250, include_live_bar: bool = True
+        ) -> dict:
+            return {
+                "symbol": symbol,
+                "timeframe": timeframe,
+                "closed_bar_close": 47000.0,
+                "live_price": 47000.0,
+                "twelvedata_credit_used": False,
+                "composite_score": 52.0,
+                "confidence_pct": 76.0,
+                "regime_mode": "TRENDING",
+                "trade_gate": {"status": "CLEAR"},
+                "binary_decision": {
+                    "decision": "EXECUTE_LONG_NOW",
+                    "allow_trade": True,
+                    "blockers": [],
+                },
+                "candle_confirmation": {
+                    "evaluation_mode": "REALTIME_LIVE_5S",
+                    "closed_bar_time": cur_m15_ts,
+                },
+                "heavy_math": {
+                    "kalman_filter": {"trend_state": "BULLISH_DRIFT", "kalman_fair_value": 46980.0},
+                    "garch_volatility": {"garch_regime": "NORMAL", "sigma_1bar_pct": 0.45},
+                    "ornstein_uhlenbeck": {"half_life_bars": 20.0, "equilibrium_price": 47100.0},
+                    "monte_carlo_first_passage": {
+                        "prob_hit_tp1_pct": 63.0,
+                        "prob_hit_tp2_pct": 38.0,
+                        "prob_hit_tp_max_pct": 18.0,
+                        "prob_full_sl_pct": 34.0,
+                        "expected_value_r": 0.25,
+                    },
+                },
+                "sniper_execution_plan": {
+                    "recommended_entry_mode": "MARKET_NOW",
+                    "anchor_source": "KALMAN_FAIR_VALUE",
+                    "entry_price_active": 47000.0,
+                    "entry_zone_low": 46950.0,
+                    "entry_zone_high": 47020.0,
+                    "preferred_limit_entry": 46985.0,
+                    "structural_stop_loss": 46600.0,
+                    "structural_sl_atr_mult": 1.6,
+                    "tp1_math": 47350.0,
+                    "tp1_math_source": "TEMBOK_1_SR_FRONT_RUN",
+                    "break_even_stop_after_tp1": 47020.0,
+                    "tp2_math": 47700.0,
+                    "tp2_math_source": "TEMBOK_UTAMA_SWING_SR",
+                    "tp_max_math": 48200.0,
+                    "tp_max_math_source": "TEMBOK_AKHIR_OUTER_WALL",
+                },
+            }
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(tg_handler)) as tg_client:
+        scanner = AutoScannerService(
+            service=_FakeLive5sSvc(),  # type: ignore[arg-type]
+            http_client=tg_client,
+            inter_symbol_delay_sec=0.0,
+            per_symbol_timeout_sec=10.0,
+        )
+        # Tick 1: pending confirmation (0 alerts yet -> protects against 1-tick flash wicks)
+        s1 = await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"], realtime_tick=True)
+        assert s1["live_ticks"] == 1
+        assert s1["alerts_sent"] == 0
+        assert len(sent_alerts) == 0
+
+        # Tick 2 (5 seconds later, sustained): fires 1 Telegram alert with Live Radar 5d badge!
+        s2 = await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"], realtime_tick=True)
+        assert s2["live_ticks"] == 2
+        assert s2["alerts_sent"] == 1
+        assert len(sent_alerts) == 1
+        assert "⚡ Live Radar 5d" in sent_alerts[0]["text"]
+        assert "Tembok Akhir (Outer Wall)" in sent_alerts[0]["text"]
+
+        # Tick 3 (same bar + direction): deduplicated -> ZERO spam!
+        s3 = await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"], realtime_tick=True)
+        assert s3["live_ticks"] == 3
+        assert s3["alerts_sent"] == 1
+        assert len(sent_alerts) == 1
+
 
 

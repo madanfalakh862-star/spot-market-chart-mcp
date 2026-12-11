@@ -478,7 +478,7 @@ def compute_math_tp_targets(
     base_tp2 = 0.65 * mc_tp2_dist + 0.35 * garch_12b if mc_tp2_dist > 0 else garch_12b
     base_tpmax = 0.65 * mc_tpmax_dist + 0.35 * garch_24b if mc_tpmax_dist > 0 else garch_24b
 
-    # Collect structural opposing barriers (nearest S/R, swings, opposing FVG)
+    # Collect ALL structural opposing walls ("tembok pasar"): S/R, swings, FVG, and 20/50/100-bar walls
     opposing_levels: list[float] = []
     if is_long:
         nr = market_structure.get("nearest_resistance")
@@ -491,7 +491,12 @@ def compute_math_tp_targets(
         bfvg = market_structure.get("nearest_bearish_fvg")
         if isinstance(bfvg, dict) and float(bfvg["low"]) > entry_price:
             opposing_levels.append(float(bfvg["low"]))
-        opposing_dists = sorted({lvl - entry_price for lvl in opposing_levels if lvl > entry_price})
+        for win in (20, 50, 100):
+            if len(highs) >= win:
+                w_high = float(np.max(highs[-win:]))
+                if w_high > entry_price:
+                    opposing_levels.append(w_high)
+        raw_dists = sorted(lvl - entry_price for lvl in opposing_levels if lvl > entry_price)
     else:
         ns = market_structure.get("nearest_support")
         if ns is not None and float(ns) < entry_price:
@@ -503,49 +508,60 @@ def compute_math_tp_targets(
         bfvg = market_structure.get("nearest_bullish_fvg")
         if isinstance(bfvg, dict) and float(bfvg["high"]) < entry_price:
             opposing_levels.append(float(bfvg["high"]))
-        opposing_dists = sorted({entry_price - lvl for lvl in opposing_levels if lvl < entry_price})
+        for win in (20, 50, 100):
+            if len(lows) >= win:
+                w_low = float(np.min(lows[-win:]))
+                if w_low < entry_price:
+                    opposing_levels.append(w_low)
+        raw_dists = sorted(entry_price - lvl for lvl in opposing_levels if lvl < entry_price)
 
-    # --- TP1 (Math Safe): Monte Carlo P62 + GARCH + OU magnet + front-run nearest S/R ---
-    tp1_floor = max(0.75 * sl_dist, 1.20 * atr_safe)
-    tp1_ceil = max(1.85 * sl_dist, 4.50 * atr_safe)
+    # Deduplicate walls closer than 0.35 * ATR so each barrier is a distinct structural wall
+    opposing_dists: list[float] = []
+    for d in raw_dists:
+        if not opposing_dists or (d - opposing_dists[-1]) >= 0.35 * atr_safe:
+            opposing_dists.append(d)
+
+    # --- TP1 (Tembok 1 / Rhythm Awal — ZERO sl_dist/RR!) ---
+    tp1_floor = 0.80 * atr_safe
+    tp1_ceil = 4.50 * atr_safe
     tp1_dist = max(tp1_floor, min(tp1_ceil, base_tp1))
-    tp1_source = "MC_P62_GARCH_CONE"
+    tp1_source = "MC_GARCH_RHYTHM_1"
 
     ou_regime = str(ou_info.get("ou_regime") or "")
     ou_eq = ou_info.get("equilibrium_price")
     if ou_regime in {"FAST_MEAN_REVERSION", "MODERATE_MEAN_REVERSION"} and ou_eq is not None:
         ou_dist = (float(ou_eq) - entry_price) if is_long else (entry_price - float(ou_eq))
         if tp1_floor <= ou_dist <= tp1_ceil:
-            tp1_dist = 0.55 * tp1_dist + 0.45 * ou_dist
-            tp1_source = "MC_P62_OU_EQUILIBRIUM"
+            tp1_dist = 0.50 * tp1_dist + 0.50 * ou_dist
+            tp1_source = "OU_EQUILIBRIUM_MAGNET"
 
-    # Front-run an immediate opposing S/R barrier so TP1 fills cleanly before rejection
+    # Front-run Wall 1 (Tembok 1) so TP1 fills cleanly before rejection
     for d in opposing_dists:
-        front_run = d - 0.15 * atr_safe
-        if tp1_floor <= front_run <= tp1_dist + 0.30 * atr_safe:
+        front_run = d - 0.10 * atr_safe
+        if tp1_floor <= front_run <= tp1_dist + 0.65 * atr_safe:
             tp1_dist = front_run
-            tp1_source = "MC_P62_SR_FRONT_RUN"
+            tp1_source = "TEMBOK_1_SR_FRONT_RUN"
             break
 
-    # --- TP2 (Math Structural Core): Monte Carlo Median + Major S/R Liquidity ---
-    tp2_floor = tp1_dist + max(0.55 * atr_safe, 0.45 * sl_dist)
-    tp2_ceil = max(3.60 * sl_dist, 9.50 * atr_safe)
+    # --- TP2 (Tembok Utama / Rhythm Inti — ZERO sl_dist/RR!) ---
+    tp2_floor = tp1_dist + 0.70 * atr_safe
+    tp2_ceil = 9.00 * atr_safe
     tp2_dist = max(tp2_floor, min(tp2_ceil, base_tp2))
-    tp2_source = "MC_MEDIAN_GARCH_CONE"
+    tp2_source = "MC_GARCH_RHYTHM_CORE"
 
     structural_tp2_candidates = [
         d - 0.10 * atr_safe
         for d in opposing_dists
         if tp2_floor <= (d - 0.10 * atr_safe) <= tp2_ceil
-        and abs((d - 0.10 * atr_safe) - tp2_dist) <= 0.35 * max(tp2_dist, atr_safe)
+        and abs((d - 0.10 * atr_safe) - tp2_dist) <= 0.45 * max(tp2_dist, atr_safe)
     ]
     if structural_tp2_candidates:
         tp2_dist = min(structural_tp2_candidates, key=lambda x: abs(x - base_tp2))
-        tp2_source = "MC_MEDIAN_STRUCTURAL_SR"
+        tp2_source = "TEMBOK_UTAMA_SWING_SR"
 
-    # --- TP Max (Math Statistical Ceiling): Monte Carlo P80 + GARCH 24-bar Cone + Outer Swing ---
-    tpmax_floor = tp2_dist + max(0.75 * atr_safe, 0.60 * sl_dist)
-    tpmax_ceil = max(5.50 * sl_dist, 15.0 * atr_safe)
+    # --- TP Max (Tembok Akhir / Batas Maksimal Ritme Matematika — ZERO sl_dist/RR!) ---
+    tpmax_floor = tp2_dist + 0.90 * atr_safe
+    tpmax_ceil = 15.0 * atr_safe
     tpmax_dist = max(tpmax_floor, min(tpmax_ceil, base_tpmax))
     tpmax_source = "MC_P80_GARCH_VOL_CONE"
 
@@ -553,11 +569,11 @@ def compute_math_tp_targets(
         d - 0.10 * atr_safe
         for d in opposing_dists
         if tpmax_floor <= (d - 0.10 * atr_safe) <= tpmax_ceil
-        and abs((d - 0.10 * atr_safe) - tpmax_dist) <= 0.35 * max(tpmax_dist, atr_safe)
+        and abs((d - 0.10 * atr_safe) - tpmax_dist) <= 0.45 * max(tpmax_dist, atr_safe)
     ]
     if outer_candidates:
         tpmax_dist = min(outer_candidates, key=lambda x: abs(x - base_tpmax))
-        tpmax_source = "MC_P80_OUTER_SWING_CONE"
+        tpmax_source = "TEMBOK_AKHIR_OUTER_WALL"
 
     if is_long:
         tp1_price = entry_price + tp1_dist

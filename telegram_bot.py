@@ -180,24 +180,30 @@ class TelegramRemoteBot:
         st = self._scanner.get_status()
         is_on = bool(st["scanner_running"] or st["scanner_enabled"])
         tf = str(st["scan_timeframe"])
+        mode = str(st.get("scan_mode") or "LIVE_5S")
+        poll_s = int(st.get("poll_seconds") or 5)
         htf_txt = "H1 + H4" if tf == "M15" else "H4 + D1"
         active_pairs = st["active_symbols"]
-        bal = float(st["account_balance_usd"])
-        risk = float(st["risk_pct"])
-        risk_usd = bal * (risk / 100.0)
 
         status_badge = "🟢 AKTIF" if is_on else "🔴 MATI (Standby)"
         toggle_btn = "🔴 Matikan Scanner" if is_on else "🟢 Nyalakan Scanner"
         next_tf = "H1" if tf == "M15" else "M15"
+        mode_badge = (
+            f"⚡ LIVE {poll_s} DETIK (RAM Chart · 0 Kredit Extra)"
+            if mode == "LIVE_5S"
+            else f"🕐 CLOSED BAR ({tf})"
+        )
+        mode_btn = "🕐 Pindah Closed Bar" if mode == "LIVE_5S" else f"⚡ Pindah Live {poll_s} Detik"
 
         text = (
-            "🤖 <b>QUANT BOT v4 — REMOTE CONTROL</b>\n"
+            "🤖 <b>QUANT BOT v4 — HEAVY-MATH REMOTE</b>\n"
             f"• Status Auto-Scanner : <b>{status_badge}</b>\n"
-            f"• Mode Scan           : <b>{tf}</b> (Filter Wajib {htf_txt})\n"
+            f"• Radar Kecepatan     : <b>{mode_badge}</b>\n"
+            f"• Timeframe &amp; HTF     : <b>{tf}</b> (Filter {htf_txt})\n"
             f"• Pair Dipantau       : <code>{', '.join(active_pairs)}</code> ({len(active_pairs)}/{len(SYMBOLS)})\n"
-            f"• Profil Risiko       : Saldo <code>${bal:,.0f}</code> · Risk <code>{risk:.2f}%</code> (<code>${risk_usd:,.2f}</code>)\n"
-            f"• Total Scan / Sinyal : <code>{st['total_scans']}</code> scan · <code>{st['alerts_sent']}</code> alert\n\n"
-            "<i>Pilih aksi lewat tombol di bawah (atau ketik <code>/risk 1000 1.0</code> untuk ubah saldo &amp; risk):</i>"
+            f"• Mesin Target        : <b>Tembok-ke-Tembok SL &amp; TP Max</b> (Non-RR)\n"
+            f"• Total Scan / Sinyal : <code>{st['total_scans']}</code> tick · <code>{st['alerts_sent']}</code> sinyal\n\n"
+            "<i>Pilih aksi lewat tombol di bawah:</i>"
         )
         keyboard = {
             "inline_keyboard": [
@@ -206,15 +212,18 @@ class TelegramRemoteBot:
                     {"text": f"⏱️ Ganti ke {next_tf}", "callback_data": "cb:toggle_tf"},
                 ],
                 [
-                    {"text": "🎯 Pilih Pair Scan", "callback_data": "cb:pairs"},
+                    {"text": mode_btn, "callback_data": "cb:toggle_mode"},
                     {"text": "🔎 Scan Sekarang", "callback_data": "cb:scan_now"},
                 ],
                 [
+                    {"text": "🎯 Pilih Pair Scan", "callback_data": "cb:pairs"},
                     {"text": "📊 Analisa Quant", "callback_data": "cb:quant_pick"},
-                    {"text": "💵 Harga Live 5 Pair", "callback_data": "cb:prices"},
                 ],
                 [
+                    {"text": "💵 Harga Live 5 Pair", "callback_data": "cb:prices"},
                     {"text": "🌐 Korelasi 5 Pair", "callback_data": "cb:corr"},
+                ],
+                [
                     {"text": "⚙️ Status Server", "callback_data": "cb:status"},
                 ],
             ]
@@ -346,22 +355,11 @@ class TelegramRemoteBot:
         norm_sym = normalize_symbol(symbol)
         norm_tf = normalize_timeframe(timeframe)
         rep = await self._service.get_quant_analysis(symbol=norm_sym, timeframe=norm_tf, count=300)
-        bdec = rep.get("binary_decision") or {}
-        sizing: dict[str, Any] | None = None
-        if bdec.get("allow_trade"):
-            bal, risk = self._scanner.risk_profile
-            sizing = await self._service.calculate_position_size(
-                symbol=norm_sym,
-                account_balance=bal,
-                risk_pct=risk,
-                timeframe=norm_tf,
-                strategy_mode="minim_sl",
-            )
         text = format_quant_report_telegram(
             symbol=norm_sym,
             timeframe=norm_tf,
             report=rep,
-            sizing=sizing,
+            sizing=None,
         )
         kb = {
             "inline_keyboard": [
@@ -449,12 +447,18 @@ class TelegramRemoteBot:
         )
 
     async def _run_scan_and_format(self, chat_id: str) -> tuple[str, dict[str, Any]]:
-        st = await self._scanner.scan_once(timeframe=self._scanner.timeframe, send_alerts=False)
+        is_live = self._scanner.scan_mode == "LIVE_5S"
+        st = await self._scanner.scan_once(
+            timeframe=self._scanner.timeframe,
+            send_alerts=False,
+            realtime_tick=is_live,
+        )
         results = st.get("latest_results") or {}
         tf = st.get("scan_timeframe")
         now_wib = _wib_str(time.time())
+        mode_lbl_hdr = "⚡ Live Radar 5d" if is_live else "Closed Bar"
         lines = [
-            f"🔎 <b>HASIL SCAN LANGSUNG ({tf})</b>",
+            f"🔎 <b>HASIL SCAN LANGSUNG ({tf} · {mode_lbl_hdr})</b>",
             f"Waktu: <code>{now_wib}</code>",
             f"Sinyal Aktif: <b>{st.get('active_signals_count', 0)}</b> dari {len(results)} pair",
             "",
@@ -470,9 +474,9 @@ class TelegramRemoteBot:
                 mode_lbl = "SEKARANG" if dec.endswith("_NOW") else "LIMIT"
                 lines.append(
                     f"{icon} <b>{sym}</b>: <b>{dec}</b> ({mode_lbl})\n"
-                    f"  Entry <code>{item.get('entry_price_active')}</code> | SL <code>{item.get('structural_stop_loss')}</code> | "
-                    f"TP1 <code>{item.get('tp1_math')}</code> | Max <code>{item.get('tp_max_math')}</code> | "
-                    f"EV <code>{item.get('expected_value_r')}R</code>"
+                    f"  Entry <code>{item.get('entry_price_active')}</code> | SL <code>{item.get('structural_stop_loss')}</code>\n"
+                    f"  TP1 <code>{item.get('tp1_math')}</code> ({item.get('prob_hit_tp1_pct')}%) | "
+                    f"TP2 <code>{item.get('tp2_math')}</code> | TP Max <code>{item.get('tp_max_math')}</code>"
                 )
             elif status == "MARKET_CLOSED_SKIPPED":
                 lines.append(f"🌙 <b>{sym}</b>: Pasar Tutup (0 kredit)")
@@ -499,19 +503,21 @@ class TelegramRemoteBot:
     def _render_status(self) -> tuple[str, dict[str, Any]]:
         st = self._scanner.get_status()
         bot_st = self.get_status()
+        mode = str(st.get("scan_mode") or "LIVE_5S")
+        poll_s = int(st.get("poll_seconds") or 5)
+        mode_txt = f"⚡ LIVE {poll_s} DETIK (RAM Chart)" if mode == "LIVE_5S" else "🕐 CLOSED BAR"
         lines = [
             "⚙️ <b>STATUS QUANT BOT v4 &amp; REMOTE</b>",
             f"• Engine          : <code>{st['engine_version']}</code>",
             f"• Auto-Scanner    : <b>{'🟢 RUNNING' if st['scanner_running'] else '🔴 STOPPED'}</b>",
-            f"• Mode Scan       : <b>{st['scan_timeframe']}</b>",
+            f"• Radar Kecepatan : <b>{mode_txt}</b>",
+            f"• Timeframe       : <b>{st['scan_timeframe']}</b>",
             f"• Pair Aktif      : <code>{', '.join(st['active_symbols'])}</code>",
-            f"• Saldo / Risk    : <code>${st['account_balance_usd']:,.2f}</code> / <code>{st['risk_pct']:.2f}%</code>",
-            f"• Total Scan      : <code>{st['total_scans']}</code> | Alert Terkirim: <code>{st['alerts_sent']}</code>",
+            f"• Target Mode     : <b>Tembok-ke-Tembok SL &amp; TP Max</b> (Non-RR)",
+            f"• Total Tick Scan : <code>{st['total_scans']}</code> (Live 5d: <code>{st.get('live_ticks', 0)}</code>) | Sinyal: <code>{st['alerts_sent']}</code>",
             f"• Scan Terakhir   : <code>{st['last_scan_iso'] or 'Belum pernah'}</code>",
             f"• Scan Berikutnya : <code>{st['next_scan_iso'] or 'Standby'}</code>",
             f"• Remote Polling  : <b>{'🟢 AKTIF' if bot_st['polling_running'] else 'Standby'}</b> ({bot_st['updates_processed']} aksi)",
-            "",
-            "<i>Tips: Kirim <code>/risk 2000 1.0</code> untuk mengatur Saldo $2,000 &amp; Risk 1.0%.</i>",
         ]
         return "\n".join(lines), self._back_menu_keyboard(
             {"text": "🔄 Refresh Status", "callback_data": "cb:status"}
@@ -583,10 +589,19 @@ class TelegramRemoteBot:
             if data == "cb:toggle_tf":
                 new_tf = "H1" if self._scanner.timeframe == "M15" else "M15"
                 self._scanner.set_timeframe(new_tf)
-                await self._answer_callback(cq_id, f"⏱️ Mode scan diganti ke {new_tf}")
+                await self._answer_callback(cq_id, f"⏱️ Timeframe diganti ke {new_tf}")
                 txt, kb = self._build_main_menu()
                 await self._edit_or_send(chat_id, message_id, txt, reply_markup=kb)
                 return {"handled": True, "action": "toggle_tf", "timeframe": new_tf}
+
+            if data == "cb:toggle_mode":
+                new_mode = "CLOSED_BAR" if self._scanner.scan_mode == "LIVE_5S" else "LIVE_5S"
+                self._scanner.set_scan_mode(new_mode)
+                label = "⚡ Radar Live 5 Detik AKTIF" if new_mode == "LIVE_5S" else "🕐 Mode Closed Bar AKTIF"
+                await self._answer_callback(cq_id, label)
+                txt, kb = self._build_main_menu()
+                await self._edit_or_send(chat_id, message_id, txt, reply_markup=kb)
+                return {"handled": True, "action": "toggle_mode", "mode": new_mode}
 
             if data == "cb:pairs":
                 await self._answer_callback(cq_id)
