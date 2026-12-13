@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+import json
 import os
+from pathlib import Path
 import time
 from typing import Any
 
@@ -29,6 +31,17 @@ from config import SYMBOLS, TIMEFRAMES, normalize_symbol, normalize_timeframe
 from market_data import MarketDataError, MarketDataService, _is_fx_market_closed, market_service
 
 ALLOWED_SCAN_TIMEFRAMES = ("M15", "H1")
+
+
+def _default_state_file() -> Path:
+    """Locate the persistent scanner state file (prefers a Railway Volume so locks survive redeploys)."""
+    env_path = os.getenv("SCANNER_STATE_FILE", "").strip()
+    if env_path:
+        return Path(env_path)
+    for d in (os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "").strip(), "/data"):
+        if d and os.path.isdir(d) and os.access(d, os.W_OK):
+            return Path(d) / "scanner_state.json"
+    return Path(__file__).resolve().parent / "data" / "scanner_state.json"
 
 
 def _iso_utc(ts: float | int | None) -> str | None:
@@ -241,11 +254,11 @@ def format_telegram_signal_message(
         [
             f"• Area SL Anti-Sweep: <code>{sl_val}</code> (Jarak {sl_pts} · {sniper.get('structural_sl_atr_mult')}× ATR)",
             "",
-            "<b>🚀 Target TP Murni Matematika Berat (Non-RR)</b>",
-            f"• <b>TP1 Safe</b>: <code>{tp1_val}</code> (+{tp1_pts} · Peluang <b>{p_tp1}%</b> · {tp1_src})",
-            f"• Geser SL ke BE+ pasca TP1: <code>{sniper.get('break_even_stop_after_tp1')}</code>",
-            f"• <b>TP2 Core</b>: <code>{tp2_val}</code> (+{tp2_pts} · Peluang <b>{p_tp2}%</b> · {tp2_src})",
-            f"• <b>TP Max</b> (Batas Statistik): <code>{tpmax_val}</code> (+{tpmax_pts} · Peluang <b>{p_tpmax}%</b> · {tpmax_src})",
+            "<b>🚀 Target TP Valid — Murni Matematika Berat (Non-RR)</b>",
+            f"• <b>TP1 Safe (TP Valid Utama)</b>: <code>{tp1_val}</code> (+{tp1_pts} · Peluang <b>{p_tp1}%</b> · {tp1_src})",
+            f"• 🛡️ Profit Shield BE+ (saat 65% ke TP1): <code>{sniper.get('break_even_stop_after_tp1')}</code>",
+            f"• <b>TP2 Core (Runner)</b>: <code>{tp2_val}</code> (+{tp2_pts} · Peluang <b>{p_tp2}%</b> · {tp2_src})",
+            f"• <b>TP Max Realistis</b>: <code>{tpmax_val}</code> (+{tpmax_pts} · Peluang <b>{p_tpmax}%</b> · {tpmax_src})",
         ]
     )
 
@@ -260,6 +273,7 @@ def format_telegram_signal_message(
     drivers = quant_h1.get("top_bullish_drivers" if is_long else "top_bearish_drivers") or []
     driver_names = ", ".join(str(d.get("name", "")) for d in drivers[:4] if isinstance(d, dict))
 
+    vp = (quant_h1.get("heavy_math") or {}).get("volume_snr_profile") or {}
     lines.extend(
         [
             "",
@@ -271,13 +285,18 @@ def format_telegram_signal_message(
             f"• HTF Alignment: {htf_line}",
         ]
     )
+    if vp.get("available"):
+        vol_tag = "Real Vol" if vp.get("has_real_volume") else "Effort Proxy"
+        lines.append(
+            f"• Volume SnR ({vol_tag}): VPOC <code>{vp.get('vpoc')}</code> | VA <code>{vp.get('val')}–{vp.get('vah')}</code> | Flow <code>{vp.get('order_flow_state')}</code> (RVOL <code>{vp.get('rvol_ratio')}x</code>)"
+        )
     if driver_names:
         lines.append(f"• Top Drivers: <code>{driver_names}</code>")
 
     lines.extend(
         [
             "",
-            "🔒 <i>Sinyal ini otomatis DIKUNCI (anti-spam) sampai menyentuh TP Max / BE+ / SL / Dibatalkan.</i>",
+            "🔒 <i>Sinyal otomatis DIKUNCI (anti-spam) + Proteksi Aktif: Profit Shield BE+ di 65% TP1, Profit Lock 65% pasca TP1, &amp; Auto-Alert CLOSE jika Heavy-Math deteksi balik arah!</i>",
             "⚠️ <i>Cek berita High-Impact (FOMC/CPI/NFP) 2 jam ke depan sebelum eksekusi.</i>",
         ]
     )
@@ -300,7 +319,7 @@ def _format_trade_event_message(
     trade: dict[str, Any],
     px: float,
 ) -> str:
-    """Format instant Telegram lifecycle alerts for LIMIT FILL, TP1, TP2, TP MAX, BE+, SL, or CANCEL."""
+    """Format instant Telegram lifecycle alerts for LIMIT FILL, PROFIT SHIELD, TP1/TP2/TP MAX, PROFIT LOCK, REVERSAL CLOSE, EARLY CUT, BE+, SL, or CANCEL."""
     sym = str(trade["symbol"])
     tf = str(trade["timeframe"])
     direction = str(trade["direction"])
@@ -319,26 +338,37 @@ def _format_trade_event_message(
             f"⚡ <b>LIMIT TERJEMPUT (POSISI AKTIF) — {sym} ({tf})</b>\n"
             f"Arah: <b>{dir_txt}</b> | Harga Jemput: <code>{px:.{dec}f}</code>\n"
             f"• SL Anti-Sweep : <code>{trade['current_sl']:.{dec}f}</code>\n"
-            f"• TP1 Safe      : <code>{trade['tp1']:.{dec}f}</code> (geser SL ke BE+ <code>{trade['be_stop']:.{dec}f}</code>)\n"
-            f"• TP2 Core      : <code>{trade['tp2']:.{dec}f}</code>\n"
+            f"• TP1 Valid     : <code>{trade['tp1']:.{dec}f}</code> (🛡️ Shield BE+ di 65% TP1)\n"
+            f"• TP2 Runner    : <code>{trade['tp2']:.{dec}f}</code>\n"
             f"• TP Max        : <code>{trade['tp_max']:.{dec}f}</code>\n"
             f"Waktu: <code>{now_wib}</code>"
         )
 
-    if event_type == "TP1_HIT":
+    if event_type == "PROFIT_SHIELD_ON":
         return (
-            f"✅ <b>TP1 SAFE KENA! — {sym} ({tf})</b>\n"
+            f"🛡️ <b>PROFIT SHIELD AKTIF (65% MENUJU TP1) — {sym} ({tf})</b>\n"
+            f"Arah: <b>{dir_txt}</b> | Entry: <code>{entry:.{dec}f}</code> → Live: <code>{px:.{dec}f}</code> (<b>{sign_pts}</b>)\n"
+            f"🔒 <b>Segera geser SL ke BE+:</b> <code>{trade['be_stop']:.{dec}f}</code> (profit besar tidak boleh berubah jadi SL!)\n"
+            f"• Menuju TP1 Valid: <code>{trade['tp1']:.{dec}f}</code>\n"
+            f"Durasi: <code>{dur}</code> · <code>{now_wib}</code>"
+        )
+
+    if event_type == "TP1_HIT":
+        lock_sl = float(trade.get("profit_lock_sl") or trade["be_stop"])
+        return (
+            f"✅ <b>TP1 SAFE KENA (TP VALID UTAMA)! — {sym} ({tf})</b>\n"
             f"Arah: <b>{dir_txt}</b> | Entry: <code>{entry:.{dec}f}</code> → Hit: <code>{px:.{dec}f}</code> (<b>{sign_pts}</b>)\n"
-            f"🔒 <b>SL otomatis digeser ke Break-Even+:</b> <code>{trade['be_stop']:.{dec}f}</code> (0% risiko rugi!)\n"
-            f"• Lanjut menuju TP2: <code>{trade['tp2']:.{dec}f}</code> | TP Max: <code>{trade['tp_max']:.{dec}f}</code>\n"
+            f"💰 <b>Amankan Profit Utama sekarang atau geser SL ke Profit Lock (+65% TP1):</b> <code>{lock_sl:.{dec}f}</code>\n"
+            f"• Runner jika tembus: TP2 <code>{trade['tp2']:.{dec}f}</code> | TP Max <code>{trade['tp_max']:.{dec}f}</code>\n"
             f"Durasi: <code>{dur}</code> · <code>{now_wib}</code>"
         )
 
     if event_type == "TP2_HIT":
+        lock_sl = float(trade.get("profit_lock_sl") or trade["tp1"])
         return (
             f"🎯 <b>TP2 CORE KENA! — {sym} ({tf})</b>\n"
             f"Arah: <b>{dir_txt}</b> | Entry: <code>{entry:.{dec}f}</code> → Hit: <code>{px:.{dec}f}</code> (<b>{sign_pts}</b>)\n"
-            f"• SL Aman di BE+: <code>{trade['be_stop']:.{dec}f}</code>\n"
+            f"💰 <b>SL Profit Lock naik ke:</b> <code>{lock_sl:.{dec}f}</code>\n"
             f"• Target Akhir TP Max: <code>{trade['tp_max']:.{dec}f}</code>\n"
             f"Durasi: <code>{dur}</code> · <code>{now_wib}</code>"
         )
@@ -348,15 +378,47 @@ def _format_trade_event_message(
             f"🏆 <b>TP MAX KENA (TEMBOK AKHIR)! — {sym} ({tf})</b>\n"
             f"Arah: <b>{dir_txt}</b> | Entry: <code>{entry:.{dec}f}</code> → Target: <code>{px:.{dec}f}</code> (<b>{sign_pts}</b>)\n"
             f"Durasi: <code>{dur}</code> · <code>{now_wib}</code>\n"
-            "🔓 <i>Posisi selesai &amp; kunci dibuka — radar kembali aktif memindai sinyal baru.</i>"
+            "🔓 <i>Posisi selesai profit penuh &amp; kunci dibuka — radar kembali aktif memindai sinyal baru.</i>"
+        )
+
+    if event_type == "PROFIT_LOCK_HIT":
+        return (
+            f"💰 <b>PROFIT LOCK EXIT (PROFIT TP1+ DIAMANKAN!) — {sym} ({tf})</b>\n"
+            f"Arah: <b>{dir_txt}</b> | Entry: <code>{entry:.{dec}f}</code> → Close Lock: <code>{px:.{dec}f}</code> (<b>{sign_pts}</b>)\n"
+            f"<i>Harga tertahan di tembok TP1/TP2 lalu berbalik — profit otomatis dikunci di atas entry, tidak balik ke nol!</i>\n"
+            f"Durasi: <code>{dur}</code> · <code>{now_wib}</code>\n"
+            "🔓 <i>Kunci dibuka — radar kembali aktif mencari setup baru.</i>"
+        )
+
+    if event_type == "REVERSAL_PROFIT_CLOSE":
+        reason = str(trade.get("reversal_reason") or "Kalman + 60 Rumus berbalik arah melawan posisi.")
+        return (
+            f"⚠️ <b>BALIK ARAH TERDETEKSI — CLOSE &amp; AMANKAN PROFIT SEKARANG! — {sym} ({tf})</b>\n"
+            f"Arah: <b>{dir_txt}</b> | Entry: <code>{entry:.{dec}f}</code> → Harga Live: <code>{px:.{dec}f}</code> (<b>{sign_pts}</b>)\n"
+            f"🧮 Alasan Heavy-Math: <code>{reason}</code>\n"
+            f"Durasi: <code>{dur}</code> · <code>{now_wib}</code>\n"
+            "🔓 <i>Posisi disarankan CLOSE profit sekarang &amp; kunci dibuka — radar kembali memindai.</i>"
+        )
+
+    if event_type == "EARLY_CUT_REVERSAL":
+        reason = str(trade.get("reversal_reason") or "Struktur Heavy-Math rusak berat melawan arah entry.")
+        full_sl_dist = abs(entry - float(trade["initial_sl"]))
+        saved = max(0.0, full_sl_dist - abs(diff_signed))
+        return (
+            f"🚨 <b>BAHAYA BALIK ARAH — CUT LOSS LEBIH AWAL SEBELUM SL! — {sym} ({tf})</b>\n"
+            f"Arah: <b>{dir_txt}</b> | Entry: <code>{entry:.{dec}f}</code> → Cut Live: <code>{px:.{dec}f}</code> (<b>{sign_pts}</b>)\n"
+            f"🛡️ Hemat kerugian vs Full SL (<code>{trade['initial_sl']:.{dec}f}</code>): <b>±{saved:.{dec}f} poin terselamatkan</b>\n"
+            f"🧮 Alasan Heavy-Math: <code>{reason}</code>\n"
+            f"Durasi: <code>{dur}</code> · <code>{now_wib}</code>\n"
+            "🔓 <i>Kunci dibuka — hindari kerugian penuh, radar menunggu struktur baru yang bersih.</i>"
         )
 
     if event_type == "BE_HIT":
         return (
-            f"🔒 <b>BREAK-EVEN+ EXIT (AMAN — TP1 SUDAH KENA) — {sym} ({tf})</b>\n"
+            f"🔒 <b>BREAK-EVEN+ EXIT (PROFIT SHIELD AMAN — 0% RUGI) — {sym} ({tf})</b>\n"
             f"Arah: <b>{dir_txt}</b> | Entry: <code>{entry:.{dec}f}</code> → Exit BE+: <code>{px:.{dec}f}</code> (<b>{sign_pts}</b>)\n"
             f"Durasi: <code>{dur}</code> · <code>{now_wib}</code>\n"
-            "🔓 <i>Sisa posisi ditutup aman tanpa rugi &amp; kunci dibuka — radar kembali aktif.</i>"
+            "🔓 <i>Posisi ditutup aman tanpa rugi &amp; kunci dibuka — radar kembali aktif.</i>"
         )
 
     if event_type == "SL_HIT":
@@ -465,8 +527,15 @@ class AutoScannerService:
         http_client: httpx.AsyncClient | None = None,
         inter_symbol_delay_sec: float = 1.5,
         per_symbol_timeout_sec: float = 45.0,
+        persist_state: bool = False,
+        state_file: str | Path | None = None,
     ) -> None:
         self._service = service or market_service
+        self._persist_state = bool(persist_state or state_file)
+        self._state_file: Path | None = (
+            Path(state_file) if state_file else (_default_state_file() if persist_state else None)
+        )
+        self._state_restored = False
         self._external_http = http_client
         self._owned_http: httpx.AsyncClient | None = None
         self._inter_symbol_delay_sec = float(inter_symbol_delay_sec)
@@ -531,9 +600,50 @@ class AutoScannerService:
             return
         if self._task is not None and not self._task.done():
             return
+        if not self._state_restored:
+            self._state_restored = True
+            self._load_state()
+            for sym in list(self._active_trades.keys()):
+                try:
+                    await asyncio.wait_for(self._backfill_restored_trade(sym), timeout=30.0)
+                except Exception:
+                    pass
         self._running = True
         self._schedule_changed.clear()
         self._task = asyncio.create_task(self._run_loop(), name="quant_v4_auto_scanner")
+
+    def _save_state(self) -> None:
+        """Persist locked trades, history & dedup keys so a restart never forgets a running signal."""
+        if not self._persist_state or self._state_file is None:
+            return
+        try:
+            payload = {
+                "version": 1,
+                "saved_at": time.time(),
+                "active_trades": self._active_trades,
+                "trade_history": self._trade_history[:20],
+                "last_alerted": [
+                    [k[0], k[1], v[0], v[1]] for k, v in self._last_alerted.items()
+                ],
+            }
+            self._state_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._state_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            tmp.replace(self._state_file)
+        except Exception as exc:  # pragma: no cover - disk issues must never stop the radar
+            self._last_error = f"State save failed: {exc.__class__.__name__}: {exc}"
+
+    def _load_state(self) -> None:
+        if not self._persist_state or self._state_file is None or not self._state_file.exists():
+            return
+        try:
+            data = json.loads(self._state_file.read_text(encoding="utf-8"))
+            self._active_trades = {str(k): dict(v) for k, v in (data.get("active_trades") or {}).items()}
+            self._trade_history = list(data.get("trade_history") or [])[:20]
+            for row in data.get("last_alerted") or []:
+                self._last_alerted[(str(row[0]), str(row[1]))] = (int(row[2]), str(row[3]))
+        except Exception as exc:  # pragma: no cover
+            self._last_error = f"State load failed: {exc.__class__.__name__}: {exc}"
 
     async def stop(self) -> None:
         """Gracefully cancel the background scanner task and close its HTTP client."""
@@ -741,13 +851,20 @@ class AutoScannerService:
         direction = "LONG" if "LONG" in decision else "SHORT"
         is_now = decision.endswith("_NOW")
 
-        entry_px = float(
-            (quant_rep.get("live_price") if is_now else None)
-            or sniper.get("entry_price_active")
-            or sniper.get("preferred_limit_entry")
-            or quant_rep.get("closed_bar_close")
-            or 0.0
-        )
+        if is_now:
+            entry_px = float(
+                quant_rep.get("live_price")
+                or sniper.get("entry_price_active")
+                or quant_rep.get("closed_bar_close")
+                or 0.0
+            )
+        else:
+            entry_px = float(
+                sniper.get("preferred_limit_entry")
+                or sniper.get("entry_price_active")
+                or quant_rep.get("closed_bar_close")
+                or 0.0
+            )
         zone_low = float(sniper.get("entry_zone_low") or entry_px)
         zone_high = float(sniper.get("entry_zone_high") or entry_px)
         initial_sl = float(sniper.get("structural_stop_loss") or entry_px)
@@ -771,6 +888,9 @@ class AutoScannerService:
             "initial_sl": initial_sl,
             "current_sl": initial_sl,
             "be_stop": be_stop,
+            "profit_lock_sl": None,
+            "shield_active": False,
+            "peak_price": entry_px,
             "tp1": tp1,
             "tp2": tp2,
             "tp_max": tp_max,
@@ -780,8 +900,13 @@ class AutoScannerService:
             "opened_at": now_ts,
             "filled_at": now_ts if is_now else None,
             "closed_bar_time": closed_bar_time,
+            "last_rev_check_ts": 0.0,
+            "reversal_reason": None,
         }
+        trade["wick_watermark"] = int(now_ts // 60) * 60 + 60
+        trade["last_checked_ts"] = now_ts
         self._active_trades[symbol] = trade
+        self._save_state()
         return trade
 
     def _close_locked_trade(
@@ -811,102 +936,310 @@ class AutoScannerService:
         self._pending_confirm.pop((symbol, str(trade["timeframe"])), None)
         return record
 
+    async def _deliver_lifecycle_alert(self, msg: str, ev_type: str) -> bool:
+        """Send a lifecycle alert with 1 retry so TP/SL results are never silently lost."""
+        res = await self.send_telegram_message(msg)
+        if not res.get("sent"):
+            await asyncio.sleep(1.0)
+            res = await self.send_telegram_message(msg)
+        if not res.get("sent"):
+            self._last_error = f"Lifecycle alert {ev_type} not delivered: {res.get('reason')}"
+            return False
+        return True
+
     async def evaluate_active_trade_tick(
         self,
         symbol: str,
         live_px: float,
         send_alerts: bool = True,
         now_ts: float | None = None,
+        bid: float | None = None,
+        ask: float | None = None,
+        bar_low: float | None = None,
+        bar_high: float | None = None,
+        note: str | None = None,
     ) -> dict[str, Any]:
-        """Evaluate 1 locked trade against a live price tick for Limit Fill / TP1 / TP2 / TP Max / BE+ / SL / Cancel."""
+        """Evaluate 1 locked trade against a live tick (and optional candle wick range).
+
+        v5.0 Protection Stack (conservative MT5 bid/ask semantics):
+        - Pre-TP1 Profit Shield: at >= 65% of TP1 distance, moves SL to BE+ so big profit never turns into SL.
+        - Post-TP1 Dynamic Profit Lock: once TP1 hits, locks >= 65% of peak MFE (minimum 65% of TP1 gain)
+          and trails upward monotonically so stalled TP1 trades exit with REAL profit instead of $0 BE!
+        - Post-TP2 Lock: locks at least 100% of TP1 gain while running to TP Max.
+        """
         trade = self._active_trades.get(symbol)
         if trade is None:
             return {"locked": False, "event": None}
 
         now = float(now_ts) if now_ts is not None else time.time()
         px = float(live_px)
-        trade["last_price"] = px
         is_long = trade["direction"] == "LONG"
+        dec = int((SYMBOLS.get(symbol) or {}).get("decimals", 2))
+        b = float(bid) if bid is not None else px
+        a = float(ask) if ask is not None else px
+        exit_px = b if is_long else a
+        fill_px = a if is_long else b
+        adverse = favorable = exit_px
+        fill_touch = fill_px
+        if bar_low is not None and bar_high is not None:
+            lo, hi = float(bar_low), float(bar_high)
+            if is_long:
+                adverse, favorable, fill_touch = min(adverse, lo), max(favorable, hi), min(fill_touch, lo)
+            else:
+                adverse, favorable, fill_touch = max(adverse, hi), min(favorable, lo), max(fill_touch, hi)
+
+        trade["last_price"] = px
+        trade["last_checked_ts"] = now
         events: list[str] = []
 
-        async def _emit(ev_type: str) -> None:
+        def _crossed_adverse(level: float) -> bool:
+            return adverse <= level if is_long else adverse >= level
+
+        def _crossed_favorable(level: float) -> bool:
+            return favorable >= level if is_long else favorable <= level
+
+        async def _emit(ev_type: str, level: float) -> None:
             events.append(ev_type)
             if send_alerts:
-                msg = _format_trade_event_message(ev_type, trade, px)
-                await self.send_telegram_message(msg)
+                msg = _format_trade_event_message(ev_type, trade, level)
+                if note:
+                    msg += f"\n<i>{note}</i>"
+                await self._deliver_lifecycle_alert(msg, ev_type)
+
+        async def _close(ev_type: str, level: float) -> dict[str, Any]:
+            await _emit(ev_type, level)
+            closed = self._close_locked_trade(symbol, ev_type, level)
+            self._save_state()
+            return {"locked": False, "event": ev_type, "trade": closed}
+
+        entry = float(trade["entry_price"])
+        tp1 = float(trade["tp1"])
+        tp2 = float(trade["tp2"])
+        tp_max = float(trade["tp_max"])
+        tp1_dist = max(abs(tp1 - entry), 1e-9)
 
         if trade["status"] == "PENDING_LIMIT":
-            # 1. Check invalidation before fill (hit SL or ran straight to TP1 or expired)
-            hit_sl_before = (px <= trade["initial_sl"]) if is_long else (px >= trade["initial_sl"])
-            hit_tp1_missed = (px >= trade["tp1"]) if is_long else (px <= trade["tp1"])
             tf_sec = TIMEFRAMES.get(str(trade["timeframe"]), {"seconds": 900})["seconds"]
-            expired = (now - float(trade["opened_at"])) >= (16 * float(tf_sec))
+            touched = (fill_touch <= entry) if is_long else (fill_touch >= entry)
+            if not touched:
+                # Price ran to TP1 without ever pulling back to the SnR limit wall -> setup void
+                if _crossed_favorable(tp1):
+                    return await _close("CANCEL_TP1_MISSED", px)
+                if (now - float(trade["opened_at"])) >= (16 * float(tf_sec)):
+                    return await _close("CANCEL_EXPIRED", px)
+                self._save_state()
+                return {"locked": True, "event": None, "trade": dict(trade)}
+            # Limit fills at limit price; reset peak to entry
+            trade["status"] = "ACTIVE"
+            trade["filled_at"] = now
+            trade["peak_price"] = entry
+            await _emit("LIMIT_FILLED", entry)
 
-            if hit_sl_before:
-                await _emit("CANCEL_SL_BEFORE_FILL")
-                closed = self._close_locked_trade(symbol, "CANCEL_SL_BEFORE_FILL", px)
-                return {"locked": False, "event": "CANCEL_SL_BEFORE_FILL", "trade": closed}
-            if hit_tp1_missed:
-                await _emit("CANCEL_TP1_MISSED")
-                closed = self._close_locked_trade(symbol, "CANCEL_TP1_MISSED", px)
-                return {"locked": False, "event": "CANCEL_TP1_MISSED", "trade": closed}
-            if expired:
-                await _emit("CANCEL_EXPIRED")
-                closed = self._close_locked_trade(symbol, "CANCEL_EXPIRED", px)
-                return {"locked": False, "event": "CANCEL_EXPIRED", "trade": closed}
+        # status == "ACTIVE": update peak MFE first
+        prev_peak = float(trade.get("peak_price") or entry)
+        new_peak = max(prev_peak, favorable) if is_long else min(prev_peak, favorable)
+        trade["peak_price"] = new_peak
+        peak_fav = max(0.0, (new_peak - entry) if is_long else (entry - new_peak))
 
-            # 2. Check limit fill: require genuine pullback to preferred_limit_entry on the SnR wall
-            filled = (px <= trade["entry_price"]) if is_long else (px >= trade["entry_price"])
-            if filled:
-                trade["status"] = "ACTIVE"
-                trade["entry_price"] = px
-                trade["filled_at"] = now
-                await _emit("LIMIT_FILLED")
-            return {"locked": True, "event": events[-1] if events else None, "trade": dict(trade)}
+        def _compute_profit_lock_level() -> float:
+            lock_gain = max(0.65 * tp1_dist, 0.65 * peak_fav)
+            if trade.get("tp2_hit"):
+                lock_gain = max(lock_gain, tp1_dist)
+            raw_lvl = (entry + lock_gain) if is_long else (entry - lock_gain)
+            existing = trade.get("profit_lock_sl")
+            if existing is not None:
+                ex_f = float(existing)
+                raw_lvl = max(raw_lvl, ex_f) if is_long else min(raw_lvl, ex_f)
+            return round(raw_lvl, dec)
 
-        # status == "ACTIVE": monitor SL / BE+ / TP1 / TP2 / TP Max
-        if not trade["tp1_hit"]:
-            hit_sl = (px <= trade["initial_sl"]) if is_long else (px >= trade["initial_sl"])
-            if hit_sl:
-                await _emit("SL_HIT")
-                closed = self._close_locked_trade(symbol, "SL_HIT", px)
-                return {"locked": False, "event": "SL_HIT", "trade": closed}
+        # 1. Adverse stop check FIRST (conservative MT5 semantics: SL / Profit Shield BE+ / Profit Lock Trail)
+        if trade["tp1_hit"]:
+            lock_lvl = trade.get("profit_lock_sl")
+            if lock_lvl is not None:
+                stop_lvl = float(lock_lvl)
+                if _crossed_adverse(stop_lvl):
+                    return await _close("PROFIT_LOCK_HIT", stop_lvl)
+            elif _crossed_adverse(float(trade["be_stop"])):
+                return await _close("BE_HIT", float(trade["be_stop"]))
+        elif trade.get("shield_active"):
+            if _crossed_adverse(float(trade["be_stop"])):
+                return await _close("BE_HIT", float(trade["be_stop"]))
         else:
-            hit_be = (px <= trade["be_stop"]) if is_long else (px >= trade["be_stop"])
-            if hit_be:
-                await _emit("BE_HIT")
-                closed = self._close_locked_trade(symbol, "BE_HIT", px)
-                return {"locked": False, "event": "BE_HIT", "trade": closed}
+            if _crossed_adverse(float(trade["initial_sl"])):
+                return await _close("SL_HIT", float(trade["initial_sl"]))
 
-        hit_tp_max = (px >= trade["tp_max"]) if is_long else (px <= trade["tp_max"])
-        if hit_tp_max:
+        # 2. Favorable milestones: TP Max -> TP1 (+Profit Lock) -> Profit Shield (65% TP1) -> TP2
+        if _crossed_favorable(tp_max):
             trade["tp1_hit"] = True
             trade["tp2_hit"] = True
-            await _emit("TP_MAX_HIT")
-            closed = self._close_locked_trade(symbol, "TP_MAX_HIT", px)
-            return {"locked": False, "event": "TP_MAX_HIT", "trade": closed}
+            return await _close("TP_MAX_HIT", tp_max)
 
-        hit_tp2 = (not trade["tp2_hit"]) and (
-            (px >= trade["tp2"]) if is_long else (px <= trade["tp2"])
-        )
-        if hit_tp2:
-            if not trade["tp1_hit"]:
-                trade["tp1_hit"] = True
-                trade["current_sl"] = trade["be_stop"]
-            trade["tp2_hit"] = True
-            await _emit("TP2_HIT")
-            return {"locked": True, "event": "TP2_HIT", "trade": dict(trade)}
-
-        hit_tp1 = (not trade["tp1_hit"]) and (
-            (px >= trade["tp1"]) if is_long else (px <= trade["tp1"])
-        )
-        if hit_tp1:
+        if not trade["tp1_hit"] and _crossed_favorable(tp1):
             trade["tp1_hit"] = True
-            trade["current_sl"] = trade["be_stop"]
-            await _emit("TP1_HIT")
-            return {"locked": True, "event": "TP1_HIT", "trade": dict(trade)}
+            trade["shield_active"] = True
+            lock_lvl = _compute_profit_lock_level()
+            trade["profit_lock_sl"] = lock_lvl
+            trade["current_sl"] = lock_lvl
+            await _emit("TP1_HIT", tp1)
+        elif (not trade["tp1_hit"]) and (not trade.get("shield_active")) and peak_fav >= 0.65 * tp1_dist:
+            trade["shield_active"] = True
+            trade["current_sl"] = float(trade["be_stop"])
+            await _emit("PROFIT_SHIELD_ON", favorable)
+        elif trade["tp1_hit"]:
+            # Continuously trail profit lock upward as price moves higher toward TP2/TP Max
+            lock_lvl = _compute_profit_lock_level()
+            trade["profit_lock_sl"] = lock_lvl
+            trade["current_sl"] = lock_lvl
+
+        if not trade["tp2_hit"] and _crossed_favorable(tp2):
+            trade["tp2_hit"] = True
+            lock_lvl = _compute_profit_lock_level()
+            trade["profit_lock_sl"] = lock_lvl
+            trade["current_sl"] = lock_lvl
+            await _emit("TP2_HIT", tp2)
+
+        self._save_state()
+        return {"locked": True, "event": events[-1] if events else None, "trade": dict(trade)}
+
+    async def evaluate_active_trade_reversal(
+        self,
+        symbol: str,
+        quant_rep: dict[str, Any],
+        live_px: float,
+        send_alerts: bool = True,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Run Heavy-Math Live Reversal & Early-Cut Guard on an ACTIVE locked trade (0 extra TD credits).
+
+        - If in profit (>= 25% TP1 gain or post-TP1) AND Kalman + 60-formula composite flip against trade
+          -> sends REVERSAL_PROFIT_CLOSE ("BALIK ARAH — CLOSE & AMANKAN PROFIT SEKARANG!") and unlocks.
+        - If in drawdown (-35% to -92% of SL distance) after >= 1 bar AND hard structural reversal hits
+          -> sends EARLY_CUT_REVERSAL ("BAHAYA BALIK ARAH — CUT LOSS LEBIH AWAL SEBELUM SL!") and unlocks.
+        """
+        trade = self._active_trades.get(symbol)
+        if trade is None or trade.get("status") != "ACTIVE":
+            return {"locked": trade is not None, "event": None}
+
+        now = float(now_ts) if now_ts is not None else time.time()
+        filled_at = float(trade.get("filled_at") or trade.get("opened_at") or now)
+        age_sec = max(0.0, now - filled_at)
+        tf_sec = float(TIMEFRAMES.get(str(trade["timeframe"]), {"seconds": 900})["seconds"])
+        trade["last_rev_check_ts"] = now
+
+        is_long = trade["direction"] == "LONG"
+        entry = float(trade["entry_price"])
+        tp1_dist = max(abs(float(trade["tp1"]) - entry), 1e-9)
+        sl_dist = max(abs(entry - float(trade["initial_sl"])), 1e-9)
+        cur_pnl = (float(live_px) - entry) if is_long else (entry - float(live_px))
+
+        l_sc = float(quant_rep.get("composite_score") or 0.0)
+        hm = quant_rep.get("heavy_math") or {}
+        kf = hm.get("kalman_filter") or {}
+        vp = hm.get("volume_snr_profile") or {}
+        l_kv = float(kf.get("kalman_velocity_atr") or 0.0)
+        l_state = str(kf.get("trend_state") or "")
+        l_delta = float(vp.get("delta_5bar") or 0.0)
+        l_rvol = float(vp.get("rvol_ratio") or 1.0)
+        vol_opp = (l_delta <= -0.45 and l_rvol >= 1.20) if is_long else (l_delta >= 0.45 and l_rvol >= 1.20)
+
+        opp_rev = (
+            ((l_sc <= -20.0 and l_kv <= -0.04) or (vol_opp and l_kv <= -0.02))
+            if is_long
+            else ((l_sc >= 20.0 and l_kv >= 0.04) or (vol_opp and l_kv >= 0.02))
+        )
+        hard_rev = (
+            ((l_sc <= -35.0 and l_kv <= -0.07) or (l_sc <= -25.0 and l_kv <= -0.05 and vol_opp))
+            if is_long
+            else ((l_sc >= 35.0 and l_kv >= 0.07) or (l_sc >= 25.0 and l_kv >= 0.05 and vol_opp))
+        )
+
+        # Case 1: In Profit + Heavy-Math / Volume Order-Flow Reversal -> Close & Secure Profit NOW!
+        if age_sec >= 60.0 and (cur_pnl >= 0.25 * tp1_dist or (trade.get("tp1_hit") and cur_pnl > 0.0)) and opp_rev:
+            trade["reversal_reason"] = (
+                f"Score {l_sc:+.1f} | Kalman {l_kv:+.3f} ATR ({l_state}) | Flow {l_delta:+.2f} ({l_rvol:.2f}x)"
+            )
+            if send_alerts:
+                msg = _format_trade_event_message("REVERSAL_PROFIT_CLOSE", trade, float(live_px))
+                await self._deliver_lifecycle_alert(msg, "REVERSAL_PROFIT_CLOSE")
+            closed = self._close_locked_trade(symbol, "REVERSAL_PROFIT_CLOSE", float(live_px))
+            self._save_state()
+            return {"locked": False, "event": "REVERSAL_PROFIT_CLOSE", "trade": closed}
+
+        # Case 2: In Drawdown after >= 1 bar + Hard Structural Breakdown -> Early Cut BEFORE Full SL!
+        if (
+            (not trade.get("tp1_hit"))
+            and (not trade.get("shield_active"))
+            and age_sec >= tf_sec
+            and (-0.92 * sl_dist <= cur_pnl <= -0.35 * sl_dist)
+            and hard_rev
+        ):
+            trade["reversal_reason"] = (
+                f"Score {l_sc:+.1f} | Kalman {l_kv:+.3f} ATR ({l_state}) | Flow {l_delta:+.2f} ({l_rvol:.2f}x)"
+            )
+            if send_alerts:
+                msg = _format_trade_event_message("EARLY_CUT_REVERSAL", trade, float(live_px))
+                await self._deliver_lifecycle_alert(msg, "EARLY_CUT_REVERSAL")
+            closed = self._close_locked_trade(symbol, "EARLY_CUT_REVERSAL", float(live_px))
+            self._save_state()
+            return {"locked": False, "event": "EARLY_CUT_REVERSAL", "trade": closed}
 
         return {"locked": True, "event": None, "trade": dict(trade)}
+
+    async def _check_locked_trade_wicks(self, symbol: str, send_alerts: bool, note: str | None = None, limit: int = 5) -> dict[str, Any] | None:
+        """Replay free Binance M1 high/low bars since the lock watermark (catches spikes between 5s ticks)."""
+        trade = self._active_trades.get(symbol)
+        if trade is None or not hasattr(self._service, "get_recent_m1_wicks"):
+            return None
+        watermark = int(trade.get("wick_watermark") or (int(float(trade["opened_at"]) // 60) * 60 + 60))
+        try:
+            bars = await self._service.get_recent_m1_wicks(symbol, since_ts=watermark, limit=limit)
+        except Exception:
+            return None
+        last_res: dict[str, Any] | None = None
+        for bar in bars:
+            if int(bar["time"]) < watermark:
+                continue
+            last_res = await self.evaluate_active_trade_tick(
+                symbol=symbol,
+                live_px=float(bar["close"]),
+                send_alerts=send_alerts,
+                bar_low=float(bar["low"]),
+                bar_high=float(bar["high"]),
+                note=note,
+            )
+            if not last_res.get("locked"):
+                return last_res
+            trade["wick_watermark"] = int(bar["time"])  # forming bar is re-checked next tick
+        return last_res
+
+    async def _backfill_restored_trade(self, symbol: str) -> None:
+        """After a restart/redeploy, replay candles since the last check so missed TP/SL are reported."""
+        trade = self._active_trades.get(symbol)
+        if trade is None:
+            return
+        note = "⏪ Terdeteksi dari candle saat bot restart/redeploy (hasil tetap dilaporkan)."
+        if (SYMBOLS.get(symbol) or {}).get("price_source") == "binance":
+            await self._check_locked_trade_wicks(symbol, send_alerts=True, note=note, limit=1000)
+            return
+        since = int(float(trade.get("last_checked_ts") or trade["opened_at"]))
+        try:
+            data = await self._service.get_candles(symbol=symbol, timeframe="M5", count=300)
+        except Exception:
+            return
+        start_bar = max(since - since % 300, int(float(trade["opened_at"])) // 300 * 300 + 300)
+        for bar in data.get("candles") or []:
+            if int(bar["time"]) < start_bar:
+                continue
+            res = await self.evaluate_active_trade_tick(
+                symbol=symbol,
+                live_px=float(bar["close"]),
+                send_alerts=True,
+                bar_low=float(bar["low"]),
+                bar_high=float(bar["high"]),
+                note=note,
+            )
+            if not res.get("locked"):
+                return
 
     async def cancel_active_trade(
         self, symbol: str, notify_telegram: bool = True
@@ -921,6 +1254,7 @@ class AutoScannerService:
             msg = _format_trade_event_message("CANCEL_MANUAL", trade, px)
             await self.send_telegram_message(msg)
         closed = self._close_locked_trade(norm_sym, "CANCEL_MANUAL", px)
+        self._save_state()
         return {"cancelled": True, "symbol": norm_sym, "trade": closed}
 
     def get_active_trades_summary(self) -> dict[str, Any]:
@@ -960,13 +1294,32 @@ class AutoScannerService:
         locked_trade = self._active_trades.get(symbol)
         if locked_trade is not None:
             live_px: float | None = None
+            q_bid: float | None = None
+            q_ask: float | None = None
             if hasattr(self._service, "get_live_price"):
                 try:
                     q = await self._service.get_live_price(symbol)
                     if not q.get("market_closed") and q.get("mid") is not None:
                         live_px = float(q["mid"])
+                        q_bid = float(q["bid"]) if q.get("bid") is not None else None
+                        q_ask = float(q["ask"]) if q.get("ask") is not None else None
                 except Exception:
                     live_px = None
+
+            # Free Binance M1 wick replay (BTC) so an SL/TP spike between 5s ticks is never missed
+            wick_res = await self._check_locked_trade_wicks(symbol, send_alerts=send_alerts)
+            if wick_res is not None and not wick_res.get("locked"):
+                return {
+                    "symbol": symbol,
+                    "timeframe": timeframe,
+                    "status": f"CLOSED_{wick_res.get('event')}",
+                    "binary_decision": "HARD_NO_TRADE",
+                    "allow_trade": False,
+                    "live_price": live_px,
+                    "lifecycle_event": wick_res.get("event"),
+                    "twelvedata_credit_used": False,
+                    "alert_sent": False,
+                }
 
             if live_px is None:
                 tr = dict(locked_trade)
@@ -989,10 +1342,47 @@ class AutoScannerService:
                 }
 
             ev_res = await self.evaluate_active_trade_tick(
-                symbol=symbol, live_px=live_px, send_alerts=send_alerts
+                symbol=symbol, live_px=live_px, send_alerts=send_alerts, bid=q_bid, ask=q_ask
             )
             if ev_res.get("locked"):
                 tr = ev_res["trade"]
+                # Every 30s on an ACTIVE trade, run Heavy-Math Live Reversal & Early-Cut Guard (0 extra TD credits)
+                now_f = time.time()
+                if (
+                    tr.get("status") == "ACTIVE"
+                    and hasattr(self._service, "get_realtime_quant_snapshot")
+                    and (now_f - float(tr.get("last_rev_check_ts") or 0.0)) >= 30.0
+                ):
+                    try:
+                        live_qrep = await self._service.get_realtime_quant_snapshot(
+                            symbol=symbol,
+                            timeframe=str(tr["timeframe"]),
+                            count=250,
+                            include_live_bar=True,
+                        )
+                        rev_res = await self.evaluate_active_trade_reversal(
+                            symbol=symbol,
+                            quant_rep=live_qrep,
+                            live_px=live_px,
+                            send_alerts=send_alerts,
+                            now_ts=now_f,
+                        )
+                        if not rev_res.get("locked"):
+                            return {
+                                "symbol": symbol,
+                                "timeframe": timeframe,
+                                "status": f"CLOSED_{rev_res.get('event')}",
+                                "binary_decision": "HARD_NO_TRADE",
+                                "allow_trade": False,
+                                "live_price": live_px,
+                                "lifecycle_event": rev_res.get("event"),
+                                "twelvedata_credit_used": False,
+                                "alert_sent": False,
+                            }
+                        tr = rev_res.get("trade") or tr
+                    except Exception:
+                        pass
+
                 return {
                     "symbol": symbol,
                     "timeframe": str(tr["timeframe"]),
@@ -1010,7 +1400,7 @@ class AutoScannerService:
                     "twelvedata_credit_used": False,
                     "alert_sent": False,
                 }
-            # If the trade just closed (TP Max / SL / BE+ / Batal), return cleanly and allow fresh scan next tick!
+            # If the trade just closed (TP Max / Profit Lock / Reversal / SL / BE+ / Batal), allow fresh scan next tick!
             return {
                 "symbol": symbol,
                 "timeframe": timeframe,
@@ -1089,6 +1479,9 @@ class AutoScannerService:
             elif abs(htf1_score) >= 22.0 and abs(trig_score) >= 15.0 and (trig_score * htf1_score) < 0:
                 htf_status = f"WAIT_COUNTER_TREND_TO_{htf1_tf}"
                 blockers.append(f"{timeframe} ({trig_score:+.1f}) opposes strong {htf1_tf} ({htf1_score:+.1f}).")
+            elif abs(trig_score) >= 85.0 and abs(htf1_score) >= 12.0 and (trig_score * htf1_score) < 0:
+                htf_status = f"WAIT_CLIMAX_COUNTER_{htf1_tf}"
+                blockers.append(f"Extreme {timeframe} climax ({trig_score:+.1f}) opposes {htf1_tf} ({htf1_score:+.1f}).")
             elif abs(htf2_score) >= 25.0 and abs(trig_score) >= 15.0 and (trig_score * htf2_score) < 0:
                 htf_status = f"WAIT_COUNTER_TREND_TO_{htf2_tf}"
                 blockers.append(f"{timeframe} ({trig_score:+.1f}) opposes strong {htf2_tf} ({htf2_score:+.1f}).")
@@ -1300,4 +1693,4 @@ class AutoScannerService:
         }
 
 
-auto_scanner = AutoScannerService(service=market_service)
+auto_scanner = AutoScannerService(service=market_service, persist_state=True)

@@ -535,11 +535,19 @@ class TelegramRemoteBot:
                 live = float(tr.get("last_price") or entry)
                 diff = (live - entry) if is_long else (entry - live)
                 diff_txt = f"{diff:+.{dec}f}"
-                tp_tag = " [TP2 ✅]" if tr.get("tp2_hit") else (" [TP1 ✅ -> BE+]" if tr.get("tp1_hit") else "")
+                if tr.get("tp2_hit"):
+                    tp_tag = " [TP2 ✅ · 💰 Profit Lock]"
+                elif tr.get("tp1_hit"):
+                    tp_tag = " [TP1 ✅ · 💰 Profit Lock 65%]"
+                elif tr.get("shield_active"):
+                    tp_tag = " [🛡️ Shield BE+]"
+                else:
+                    tp_tag = ""
+                sl_lbl = "Profit Lock" if tr.get("tp1_hit") else ("Shield BE+" if tr.get("shield_active") else "SL")
                 lines.append(
                     f"🔒 <b>{sym} ({tr.get('timeframe')})</b> — <b>{dir_lbl}</b> (<code>{tr.get('status')}</code>){tp_tag}\n"
                     f"• Entry: <code>{entry:.{dec}f}</code> | Live: <code>{live:.{dec}f}</code> (<code>{diff_txt}</code>)\n"
-                    f"• SL/BE+: <code>{tr['current_sl']:.{dec}f}</code> | TP1: <code>{tr['tp1']:.{dec}f}</code>\n"
+                    f"• {sl_lbl}: <code>{tr['current_sl']:.{dec}f}</code> | TP1 Valid: <code>{tr['tp1']:.{dec}f}</code>\n"
                     f"• TP2: <code>{tr['tp2']:.{dec}f}</code> | TP Max: <code>{tr['tp_max']:.{dec}f}</code>\n"
                 )
                 cancel_row.append(
@@ -551,7 +559,23 @@ class TelegramRemoteBot:
             for h in history[:5]:
                 out = str(h.get("outcome") or "")
                 pts = h.get("points_result")
-                icon = "🏆" if out == "TP_MAX_HIT" else ("🔒" if out == "BE_HIT" else ("🛑" if out == "SL_HIT" else "🚫"))
+                icon = (
+                    "🏆"
+                    if out == "TP_MAX_HIT"
+                    else (
+                        "💰"
+                        if out in {"PROFIT_LOCK_HIT", "REVERSAL_PROFIT_CLOSE"}
+                        else (
+                            "🛡️"
+                            if out == "BE_HIT"
+                            else (
+                                "🚨"
+                                if out == "EARLY_CUT_REVERSAL"
+                                else ("🛑" if out == "SL_HIT" else "🚫")
+                            )
+                        )
+                    )
+                )
                 lines.append(
                     f"{icon} <b>{h.get('symbol')}</b> ({h.get('direction')}): <code>{out}</code> ({pts:+} poin)"
                     if isinstance(pts, (int, float))

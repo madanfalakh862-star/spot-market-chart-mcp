@@ -19,6 +19,7 @@ from heavy_math import (
     compute_monte_carlo_first_passage,
     compute_ornstein_uhlenbeck,
     compute_pca_factor_decomposition,
+    compute_volume_snr_profile,
 )
 
 _BARS_PER_YEAR: dict[str, float] = {
@@ -1082,9 +1083,10 @@ def _build_sniper_execution_plan(
     kalman_fair_value: float | None = None,
     garch_sigma_1bar: float | None = None,
     symbol: str = "XAUUSD",
+    volume_profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build true SnR-to-SnR ('Tembok ke Tembok') Entry Plan (zero float entry ON SnR wall)
-    and Anti-Sweep Origin-Wall + GARCH Rhythm SL.
+    """Build true SnR + Volume-Profile ('Tembok ke Tembok') Entry Plan (minimal float ON SnR/VPOC/HVN wall)
+    and Anti-Sweep Origin-Wall + HVN Liquidity + GARCH Rhythm SL.
     """
     recent_w = min(12, len(highs))
     imp_high = max(highs[-recent_w:])
@@ -1093,6 +1095,7 @@ def _build_sniper_execution_plan(
 
     is_long = bias == "LONG"
     is_btc = symbol.upper() == "BTCUSD"
+    vp = volume_profile if isinstance(volume_profile, dict) and volume_profile.get("available") else {}
     anchor_sources: list[tuple[float, str]] = []
     garch_noise = (
         float(last_close) * float(garch_sigma_1bar) * 1.25
@@ -1121,6 +1124,16 @@ def _build_sniper_execution_plan(
             if (last_close - 2.8 * atr_safe) <= fl <= (last_close + 0.15 * atr_safe):
                 anchor_sources.append((fl, "TEMBOK_SUPPORT_SNR"))
 
+        # Institutional Volume / Effort Profile Support Walls (VPOC, VAL, HVN)
+        for vp_key, vp_lbl in (("vpoc", "TEMBOK_VPOC_VOLUME_SNR"), ("val", "TEMBOK_VAL_VOLUME_SNR")):
+            vl = vp.get(vp_key)
+            if vl is not None and (last_close - 2.8 * atr_safe) <= float(vl) <= (last_close + 0.15 * atr_safe):
+                anchor_sources.append((float(vl), vp_lbl))
+        for hlvl in vp.get("hvn_support_walls") or []:
+            fh = float(hlvl)
+            if (last_close - 2.8 * atr_safe) <= fh <= (last_close + 0.15 * atr_safe):
+                anchor_sources.append((fh, "TEMBOK_HVN_VOLUME_WALL"))
+
         if bos_dir == "BULLISH" and bos_lvl is not None:
             bl = float(bos_lvl)
             if (last_close - 2.5 * atr_safe) <= bl <= (last_close + 0.15 * atr_safe):
@@ -1133,7 +1146,7 @@ def _build_sniper_execution_plan(
             anchor_sources.append((imp_mid, "IMPULSE_50PCT_FIB"))
 
         if anchor_sources:
-            # Nearest real SnR Support/Demand wall at or below current close -> minimal float
+            # Nearest real SnR / Volume Support wall at or below current close -> minimal float
             anchor, anchor_label = max(anchor_sources, key=lambda x: x[0])
         elif kalman_fair_value is not None and (last_close - 2.0 * atr_safe) <= kalman_fair_value <= last_close:
             anchor = float(kalman_fair_value)
@@ -1153,6 +1166,12 @@ def _build_sniper_execution_plan(
         nr = market_structure.get("nearest_resistance")
         if nr is not None and float(nr) > last_close:
             opp_walls_live.append(float(nr))
+        for w in vp.get("hvn_resistance_walls") or []:
+            if float(w) > last_close:
+                opp_walls_live.append(float(w))
+        vah = vp.get("vah")
+        if vah is not None and float(vah) > last_close:
+            opp_walls_live.append(float(vah))
         live_headroom_atr = (
             (min(opp_walls_live) - last_close) / atr_safe if opp_walls_live else 2.5
         )
@@ -1172,6 +1191,11 @@ def _build_sniper_execution_plan(
         ]
         if nr is not None and float(nr) > entry_active:
             opp_walls_entry.append(float(nr))
+        for w in vp.get("hvn_resistance_walls") or []:
+            if float(w) > entry_active:
+                opp_walls_entry.append(float(w))
+        if vah is not None and float(vah) > entry_active:
+            opp_walls_entry.append(float(vah))
         headroom_atr = (
             (min(opp_walls_entry) - entry_active) / atr_safe if opp_walls_entry else 2.5
         )
@@ -1185,11 +1209,18 @@ def _build_sniper_execution_plan(
         for lvl in market_structure.get("support_walls") or []:
             if float(lvl) < (sl_ref - 0.15 * atr_safe):
                 origin_walls.append(float(lvl))
+        # Hide Anti-Sweep SL behind institutional HVN / VAL liquidity walls too
+        for hlvl in vp.get("hvn_support_walls") or []:
+            if float(hlvl) < (sl_ref - 0.15 * atr_safe):
+                origin_walls.append(float(hlvl))
+        val_lvl = vp.get("val")
+        if val_lvl is not None and float(val_lvl) < (sl_ref - 0.15 * atr_safe):
+            origin_walls.append(float(val_lvl))
 
         if origin_walls:
             nearest_wall = max(origin_walls)
             raw_sl = nearest_wall - wall_buf
-            sl_source = "TEMBOK_SUPPORT_PLUS_GARCH_BUFFER"
+            sl_source = "TEMBOK_SNR_VOLUME_PLUS_GARCH_BUFFER"
         else:
             raw_sl = sl_ref - (1.85 if is_btc else 2.05) * atr_safe
             sl_source = "GARCH_ATR_RHYTHM_SL"
@@ -1214,6 +1245,16 @@ def _build_sniper_execution_plan(
             if (last_close - 0.15 * atr_safe) <= fl <= (last_close + 2.8 * atr_safe):
                 anchor_sources.append((fl, "TEMBOK_RESISTANCE_SNR"))
 
+        # Institutional Volume / Effort Profile Resistance Walls (VPOC, VAH, HVN)
+        for vp_key, vp_lbl in (("vpoc", "TEMBOK_VPOC_VOLUME_SNR"), ("vah", "TEMBOK_VAH_VOLUME_SNR")):
+            vl = vp.get(vp_key)
+            if vl is not None and (last_close - 0.15 * atr_safe) <= float(vl) <= (last_close + 2.8 * atr_safe):
+                anchor_sources.append((float(vl), vp_lbl))
+        for hlvl in vp.get("hvn_resistance_walls") or []:
+            fh = float(hlvl)
+            if (last_close - 0.15 * atr_safe) <= fh <= (last_close + 2.8 * atr_safe):
+                anchor_sources.append((fh, "TEMBOK_HVN_VOLUME_WALL"))
+
         if bos_dir == "BEARISH" and bos_lvl is not None:
             bl = float(bos_lvl)
             if (last_close - 0.15 * atr_safe) <= bl <= (last_close + 2.5 * atr_safe):
@@ -1226,7 +1267,7 @@ def _build_sniper_execution_plan(
             anchor_sources.append((imp_mid, "IMPULSE_50PCT_FIB"))
 
         if anchor_sources:
-            # Nearest real SnR Resistance/Supply wall at or above current close -> minimal float
+            # Nearest real SnR / Volume Resistance wall at or above current close -> minimal float
             anchor, anchor_label = min(anchor_sources, key=lambda x: x[0])
         elif kalman_fair_value is not None and last_close <= kalman_fair_value <= (last_close + 2.0 * atr_safe):
             anchor = float(kalman_fair_value)
@@ -1246,6 +1287,12 @@ def _build_sniper_execution_plan(
         ns = market_structure.get("nearest_support")
         if ns is not None and float(ns) < last_close:
             opp_walls_live.append(float(ns))
+        for w in vp.get("hvn_support_walls") or []:
+            if float(w) < last_close:
+                opp_walls_live.append(float(w))
+        val = vp.get("val")
+        if val is not None and float(val) < last_close:
+            opp_walls_live.append(float(val))
         live_headroom_atr = (
             (last_close - max(opp_walls_live)) / atr_safe if opp_walls_live else 2.5
         )
@@ -1265,6 +1312,11 @@ def _build_sniper_execution_plan(
         ]
         if ns is not None and float(ns) < entry_active:
             opp_walls_entry.append(float(ns))
+        for w in vp.get("hvn_support_walls") or []:
+            if float(w) < entry_active:
+                opp_walls_entry.append(float(w))
+        if val is not None and float(val) < entry_active:
+            opp_walls_entry.append(float(val))
         headroom_atr = (
             (entry_active - max(opp_walls_entry)) / atr_safe if opp_walls_entry else 2.5
         )
@@ -1278,11 +1330,18 @@ def _build_sniper_execution_plan(
         for lvl in market_structure.get("resistance_walls") or []:
             if float(lvl) > (sl_ref + 0.15 * atr_safe):
                 origin_walls.append(float(lvl))
+        # Hide Anti-Sweep SL behind institutional HVN / VAH liquidity walls too
+        for hlvl in vp.get("hvn_resistance_walls") or []:
+            if float(hlvl) > (sl_ref + 0.15 * atr_safe):
+                origin_walls.append(float(hlvl))
+        vah_lvl = vp.get("vah")
+        if vah_lvl is not None and float(vah_lvl) > (sl_ref + 0.15 * atr_safe):
+            origin_walls.append(float(vah_lvl))
 
         if origin_walls:
             nearest_wall = min(origin_walls)
             raw_sl = nearest_wall + wall_buf
-            sl_source = "TEMBOK_RESISTANCE_PLUS_GARCH_BUFFER"
+            sl_source = "TEMBOK_SNR_VOLUME_PLUS_GARCH_BUFFER"
         else:
             raw_sl = sl_ref + (1.85 if is_btc else 2.05) * atr_safe
             sl_source = "GARCH_ATR_RHYTHM_SL"
@@ -1338,17 +1397,38 @@ def _build_binary_decision(
     garch: dict[str, Any],
     ou: dict[str, Any],
     monte_carlo: dict[str, Any],
-    max_full_sl_prob_pct: float = 48.0,
+    max_full_sl_prob_pct: float = 42.0,
     recommended_entry_mode: str = "LIMIT_PULLBACK",
     headroom_to_wall_atr: float | None = None,
+    confidence_pct: float | None = None,
+    min_tp1_prob_pct: float = 56.0,
+    min_prob_edge_pct: float = 14.0,
+    volume_profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Strict binary Heavy-Math Wall-to-Wall Signal Gate (ZERO R:R / ZERO EV profit veto)."""
+    """Strict binary Heavy-Math Wall-to-Wall Signal Gate v5.0 (ZERO R:R / ZERO EV profit veto, strict Anti-SL)."""
     blockers: list[str] = []
     gate_status = str(trade_gate.get("status") or "CLEAR")
     if gate_status == "NO_TRADE_VOLATILITY_SHOCK":
         blockers.append("Trade Gate blocked: VOLATILITY_SHOCK (post-news climax).")
     elif gate_status == "NO_TRADE_LOW_CONVICTION":
         blockers.append("Trade Gate blocked: LOW_CONVICTION (<25% confidence or neutral score).")
+
+    if confidence_pct is not None and float(confidence_pct) < 38.0:
+        blockers.append(
+            f"Conviction too weak for consistent SnR entry ({float(confidence_pct):.1f}% < 38.0%)."
+        )
+
+    # Anti-Climax Exhaustion Guard: block even LIMIT orders immediately after extreme spike/crash climaxes
+    imp_atr = abs(float(trade_gate.get("impulse_3_4_bar_atr") or 0.0))
+    dist_ema_atr = abs(float(trade_gate.get("dist_ema21_atr") or 0.0))
+    if imp_atr >= 2.60:
+        blockers.append(
+            f"Post-climax exhaustion ({imp_atr:.2f}x ATR 3-4 bar impulse >= 2.60x) — wait for base formation."
+        )
+    elif dist_ema_atr >= 2.20:
+        blockers.append(
+            f"Extreme EMA21 stretch ({dist_ema_atr:.2f}x ATR >= 2.20x) — high snap-back SL risk."
+        )
 
     if garch.get("garch_regime") == "VOLATILITY_SHOCK":
         blockers.append(
@@ -1361,10 +1441,40 @@ def _build_binary_decision(
         )
 
     k_vel_atr = float(kalman.get("kalman_velocity_atr") or 0.0)
-    if bias == "LONG" and k_vel_atr < -0.02:
-        blockers.append(f"Kalman velocity ({k_vel_atr:+.3f} ATR/bar) opposes LONG bias.")
-    elif bias == "SHORT" and k_vel_atr > 0.02:
-        blockers.append(f"Kalman velocity ({k_vel_atr:+.3f} ATR/bar) opposes SHORT bias.")
+    k_z = float(kalman.get("price_vs_kalman_atr") or 0.0)
+    k_state = str(kalman.get("trend_state") or "")
+    if bias == "LONG":
+        if k_vel_atr < 0.02:
+            blockers.append(f"Kalman velocity ({k_vel_atr:+.3f} ATR/bar) lacks bullish drift (>= +0.020).")
+        if k_z < -0.35:
+            blockers.append(f"Falling-knife LONG guard: price {k_z:+.2f}x ATR below Kalman Fair Value.")
+        if k_state == "BULLISH_DECELERATING" and k_z >= 0.85:
+            blockers.append(f"Kalman decelerating at stretched top (Z={k_z:+.2f}x ATR).")
+    elif bias == "SHORT":
+        if k_vel_atr > -0.02:
+            blockers.append(f"Kalman velocity ({k_vel_atr:+.3f} ATR/bar) lacks bearish drift (<= -0.020).")
+        if k_z > 0.35:
+            blockers.append(f"Rising-knife SHORT guard: price {k_z:+.2f}x ATR above Kalman Fair Value.")
+        if k_state == "BEARISH_DECELERATING" and k_z <= -0.85:
+            blockers.append(f"Kalman decelerating at stretched bottom (Z={k_z:+.2f}x ATR).")
+
+    # Volume / Order-Flow Absorption Trap Anti-SL Guard
+    if isinstance(volume_profile, dict) and volume_profile.get("available"):
+        delta5 = float(volume_profile.get("delta_5bar") or 0.0)
+        rvol = float(volume_profile.get("rvol_ratio") or 1.0)
+        has_real_vol = bool(volume_profile.get("has_real_volume"))
+        if bias == "LONG" and delta5 <= -0.40 and rvol >= 1.25:
+            blockers.append(
+                f"Volume/Order-Flow Anti-SL: heavy sell absorption (delta {delta5:+.2f}, RVOL {rvol:.2f}x) opposes LONG."
+            )
+        elif bias == "SHORT" and delta5 >= 0.40 and rvol >= 1.25:
+            blockers.append(
+                f"Volume/Order-Flow Anti-SL: heavy buy absorption (delta {delta5:+.2f}, RVOL {rvol:.2f}x) opposes SHORT."
+            )
+        if has_real_vol and rvol < 0.40:
+            blockers.append(
+                f"Dead-book low real volume (RVOL {rvol:.2f}x < 0.40x) — high fakeout SL risk."
+            )
 
     ou_z = float(ou.get("ou_zscore") or 0.0)
     if ou.get("ou_regime") == "FAST_MEAN_REVERSION":
@@ -1385,9 +1495,13 @@ def _build_binary_decision(
         blockers.append(
             f"Monte Carlo SL wall risk {p_sl:.1f}% exceeds safety ceiling ({max_full_sl_prob_pct:.0f}%)."
         )
-    if p_tp1 <= p_sl:
+    if p_tp1 < min_tp1_prob_pct:
         blockers.append(
-            f"Monte Carlo Tembok 1 probability ({p_tp1:.1f}%) does not dominate SL wall risk ({p_sl:.1f}%)."
+            f"Monte Carlo TP1 Valid probability ({p_tp1:.1f}%) below minimum threshold ({min_tp1_prob_pct:.0f}%)."
+        )
+    if (p_tp1 - p_sl) < min_prob_edge_pct:
+        blockers.append(
+            f"Monte Carlo probability edge too thin (TP1 {p_tp1:.1f}% vs SL {p_sl:.1f}%; need >= +{min_prob_edge_pct:.0f}%)."
         )
 
     if blockers:
@@ -1830,11 +1944,12 @@ def compute_quant_analysis(
         price_dec=price_dec,
     )
 
-    # --- Quant Bot v4 NumPy Heavy-Math Models (Kalman + GARCH(1,1) + Ornstein-Uhlenbeck) ---
+    # --- Quant Bot v5 NumPy Heavy-Math Models (Kalman + GARCH(1,1) + OU + Volume/Effort SnR Profile) ---
     opens_np = np.asarray(opens, dtype=np.float64)
     highs_np = np.asarray(highs, dtype=np.float64)
     lows_np = np.asarray(lows, dtype=np.float64)
     closes_np = np.asarray(closes, dtype=np.float64)
+    volumes_np = np.asarray([float(c.get("volume", 0.0) or 0.0) for c in candles], dtype=np.float64)
     atr_np = np.asarray(
         [float(v) if v is not None else np.nan for v in atr_s], dtype=np.float64
     )
@@ -1847,8 +1962,17 @@ def compute_quant_analysis(
         log_returns=log_rets_np, bars_per_year=bars_per_year
     )
     ou_info = compute_ornstein_uhlenbeck(closes=closes_np, price_dec=price_dec)
+    volume_profile = compute_volume_snr_profile(
+        opens=opens_np,
+        highs=highs_np,
+        lows=lows_np,
+        closes=closes_np,
+        volumes=volumes_np,
+        atr_safe=atr_safe,
+        price_dec=price_dec,
+    )
 
-    # Sniper Wall-to-Wall Execution Plan & Anti-Sweep Origin-Wall SL
+    # Sniper Wall-to-Wall Execution Plan & Anti-Sweep Origin-Wall + HVN Liquidity SL
     sniper_execution_plan = _build_sniper_execution_plan(
         timeframe=timeframe,
         bias=bias,
@@ -1863,9 +1987,10 @@ def compute_quant_analysis(
         kalman_fair_value=kalman_info.get("kalman_fair_value"),
         garch_sigma_1bar=garch_raw.get("sigma_1bar_raw"),
         symbol=symbol,
+        volume_profile=volume_profile,
     )
 
-    # 3,000-Path Math-Derived TP1 / TP2 / TP Max (Monte Carlo MFE + GARCH + OU + S/R Structure)
+    # 3,000-Path Math-Derived TP1 / TP2 / TP Max (Monte Carlo MFE + GARCH + OU + S/R & Volume Profile Walls)
     closed_bar_time = int(candles[-1]["time"])
     active_entry = float(sniper_execution_plan["entry_price_active"])
     structural_sl_val = float(sniper_execution_plan["structural_stop_loss"])
@@ -1887,6 +2012,7 @@ def compute_quant_analysis(
         price_dec=price_dec,
         n_paths=3000,
         horizon_bars=36,
+        volume_profile=volume_profile,
     )
     sim_cache = math_tps.pop("_sim_cache", None)
     sniper_execution_plan["tp1_safe_1_1r"] = math_tps["tp1_price"]
@@ -1939,6 +2065,8 @@ def compute_quant_analysis(
         monte_carlo=mc_info,
         recommended_entry_mode=str(sniper_execution_plan.get("recommended_entry_mode") or "LIMIT_PULLBACK"),
         headroom_to_wall_atr=sniper_execution_plan.get("headroom_to_wall_atr"),
+        confidence_pct=float(adaptive["confidence_pct"]),
+        volume_profile=volume_profile,
     )
     if not binary_decision["allow_trade"]:
         sniper_execution_plan["order_type"] = "NO_ORDER"
@@ -2066,6 +2194,7 @@ def compute_quant_analysis(
             "kalman_filter": kalman_info,
             "garch_volatility": garch_public,
             "ornstein_uhlenbeck": ou_info,
+            "volume_snr_profile": volume_profile,
             "monte_carlo_first_passage": mc_info,
         },
         "trade_gate": trade_gate,

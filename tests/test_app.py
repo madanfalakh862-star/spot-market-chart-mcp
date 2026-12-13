@@ -1823,12 +1823,20 @@ async def test_live_5s_mt5_radar_zero_extra_credits_and_2tick_confirmation(
     sq_calls = {"count": 0}
     live_prices = [3750.20, 3751.40, 3752.10, 3753.00]
 
-    # Build 160 clean M15 candles ending at cur_m15_ts (newest first as Twelve Data returns)
+    # Build 160 clean OPEN-MARKET M15 candles (skipping weekend closure so test is deterministic 7 days/week)
+    from market_data import _is_fx_market_closed
     td_values = []
     px = 3700.0
+    open_times: list[int] = []
+    cand_t = cur_m15_ts
+    while len(open_times) < 160:
+        closed_chk, _ = _is_fx_market_closed("XAUUSD", cand_t, "M15")
+        if not closed_chk:
+            open_times.append(cand_t)
+        cand_t -= 900
+    open_times.reverse()
     bars_asc = []
-    for i in range(160):
-        t = cur_m15_ts - (159 - i) * 900
+    for t in open_times:
         o = px
         c = o + 0.30
         bars_asc.append((t, o, max(o, c) + 0.6, min(o, c) - 0.5, c))
@@ -2077,23 +2085,70 @@ async def test_snr_wall_headroom_and_active_trade_lock_lifecycle(
         assert svc.quant_calls == calls_after_lock  # skipped heavy entry scan while locked!
         assert st2["latest_results"]["BTCUSD"]["status"] == "LOCKED_PENDING_LIMIT"
 
-        # B. Test LIMIT_FILLED -> TP1_HIT -> BE_HIT unlock lifecycle
-        ev_fill = await scanner.evaluate_active_trade_tick("BTCUSD", 3748.2, send_alerts=True)
+        # B. Test LIMIT_FILLED -> PROFIT_SHIELD_ON (65% TP1) -> TP1_HIT (+Profit Lock 65%) -> PROFIT_LOCK_HIT unlock
+        ev_fill = await scanner.evaluate_active_trade_tick("BTCUSD", 3748.0, send_alerts=True)
         assert ev_fill["event"] == "LIMIT_FILLED"
         assert "LIMIT TERJEMPUT" in sent_alerts[-1]["text"]
 
+        # Move 70% toward TP1 (3748 -> 3736.8 = +11.2 / 16.0 = 70%) -> activates Profit Shield BE+!
+        ev_shield = await scanner.evaluate_active_trade_tick("BTCUSD", 3736.8, send_alerts=True)
+        assert ev_shield["event"] == "PROFIT_SHIELD_ON"
+        assert ev_shield["trade"]["shield_active"] is True
+        assert ev_shield["trade"]["current_sl"] == 3747.0
+        assert "PROFIT SHIELD AKTIF" in sent_alerts[-1]["text"]
+
+        # Hit TP1 (3731.5 <= 3732.0) -> locks dynamic Profit Lock SL at +65% gain (3737.28), NOT $0 BE!
         ev_tp1 = await scanner.evaluate_active_trade_tick("BTCUSD", 3731.5, send_alerts=True)
         assert ev_tp1["event"] == "TP1_HIT"
         assert "TP1 SAFE KENA" in sent_alerts[-1]["text"]
-        assert ev_tp1["trade"]["current_sl"] == 3747.0
+        assert ev_tp1["trade"]["current_sl"] < 3740.0  # locked REAL profit (+65% of peak), much better than BE 3747!
 
-        ev_be = await scanner.evaluate_active_trade_tick("BTCUSD", 3747.2, send_alerts=True)
-        assert ev_be["event"] == "BE_HIT"
-        assert ev_be["locked"] is False
-        assert "BREAK-EVEN+ EXIT" in sent_alerts[-1]["text"]
+        # Reversal hits Profit Lock -> exits with REAL profit (+10+ pts) instead of $0 BE!
+        ev_lock = await scanner.evaluate_active_trade_tick("BTCUSD", 3739.0, send_alerts=True)
+        assert ev_lock["event"] == "PROFIT_LOCK_HIT"
+        assert ev_lock["locked"] is False
+        assert ev_lock["trade"]["points_result"] > 9.0
+        assert "PROFIT LOCK EXIT" in sent_alerts[-1]["text"]
         assert scanner.get_active_trades_summary()["active_count"] == 0
 
-        # C. Lock again -> test TP2_HIT -> TP_MAX_HIT unlock
+        # C. Lock again -> test Live Heavy-Math REVERSAL_PROFIT_CLOSE ("BALIK ARAH — CLOSE & AMANKAN PROFIT!")
+        await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
+        await scanner.evaluate_active_trade_tick("BTCUSD", 3748.0, send_alerts=True, now_ts=1797001000.0)
+        rev_close = await scanner.evaluate_active_trade_reversal(
+            symbol="BTCUSD",
+            quant_rep={
+                "composite_score": 28.5,
+                "heavy_math": {"kalman_filter": {"kalman_velocity_atr": 0.065, "trend_state": "BULLISH_ACCELERATING"}},
+            },
+            live_px=3740.0,  # +8 pts profit (>= 25% of TP1=16)
+            send_alerts=True,
+            now_ts=1797001120.0,  # 120s after fill
+        )
+        assert rev_close["event"] == "REVERSAL_PROFIT_CLOSE"
+        assert rev_close["locked"] is False
+        assert rev_close["trade"]["points_result"] == 8.0
+        assert "BALIK ARAH TERDETEKSI" in sent_alerts[-1]["text"]
+
+        # D. Lock again -> test EARLY_CUT_REVERSAL before full SL!
+        svc.bar_t += 900
+        await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
+        await scanner.evaluate_active_trade_tick("BTCUSD", 3748.0, send_alerts=True, now_ts=1797002000.0)
+        early_cut = await scanner.evaluate_active_trade_reversal(
+            symbol="BTCUSD",
+            quant_rep={
+                "composite_score": 44.0,
+                "heavy_math": {"kalman_filter": {"kalman_velocity_atr": 0.11, "trend_state": "BULLISH_ACCELERATING"}},
+            },
+            live_px=3754.0,  # -6 pts (-50% of SL=12)
+            send_alerts=True,
+            now_ts=1797003000.0,  # > 900s (1 M15 bar) after fill
+        )
+        assert early_cut["event"] == "EARLY_CUT_REVERSAL"
+        assert early_cut["locked"] is False
+        assert "CUT LOSS LEBIH AWAL" in sent_alerts[-1]["text"]
+
+        # E. Lock again -> test TP2_HIT -> TP_MAX_HIT unlock
+        svc.bar_t += 900
         await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
         await scanner.evaluate_active_trade_tick("BTCUSD", 3748.0, send_alerts=True)  # fill
         ev_tp2 = await scanner.evaluate_active_trade_tick("BTCUSD", 3719.0, send_alerts=True)
@@ -2104,7 +2159,7 @@ async def test_snr_wall_headroom_and_active_trade_lock_lifecycle(
         assert ev_max["locked"] is False
         assert "TP MAX KENA (TEMBOK AKHIR)" in sent_alerts[-1]["text"]
 
-        # D. Lock again -> test SL_HIT before TP1 -> unlock
+        # F. Lock again -> test SL_HIT before TP1 -> unlock
         svc.bar_t += 900
         await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
         await scanner.evaluate_active_trade_tick("BTCUSD", 3748.0, send_alerts=True)  # fill
@@ -2113,7 +2168,7 @@ async def test_snr_wall_headroom_and_active_trade_lock_lifecycle(
         assert ev_sl["locked"] is False
         assert "STOP LOSS KENA" in sent_alerts[-1]["text"]
 
-        # E. Lock again -> test manual cancel button cb:cancel_trade:BTCUSD & cb:active_trades
+        # G. Lock again -> test manual cancel button cb:cancel_trade:BTCUSD & cb:active_trades
         svc.bar_t += 900
         await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
         assert scanner.get_active_trades_summary()["active_count"] == 1
@@ -2126,6 +2181,45 @@ async def test_snr_wall_headroom_and_active_trade_lock_lifecycle(
         )
         assert r_can["cancelled"] is True
         assert scanner.get_active_trades_summary()["active_count"] == 0
+
+        # H. Verify v5.0 Anti-Climax & Falling-Knife entry gates block bad setups
+        climax = _build_binary_decision(
+            bias="SHORT",
+            trade_gate={"status": "WAIT_PULLBACK", "impulse_3_4_bar_atr": -3.01, "dist_ema21_atr": -1.7},
+            kalman={"kalman_velocity_atr": -0.20, "price_vs_kalman_atr": -0.15},
+            garch={"garch_regime": "NORMAL", "vol_expansion_ratio": 1.0},
+            ou={"ou_regime": "MODERATE_MEAN_REVERSION", "ou_zscore": 0.2},
+            monte_carlo={"prob_full_sl_pct": 20.0, "prob_hit_tp1_pct": 80.0, "expected_value_r": 0.3},
+            confidence_pct=95.0,
+        )
+        assert climax["allow_trade"] is False
+        assert any("climax" in b.lower() for b in climax["blockers"])
+
+        knife = _build_binary_decision(
+            bias="LONG",
+            trade_gate={"status": "CLEAR", "impulse_3_4_bar_atr": 0.5, "dist_ema21_atr": 0.2},
+            kalman={"kalman_velocity_atr": 0.06, "price_vs_kalman_atr": -0.55},
+            garch={"garch_regime": "NORMAL", "vol_expansion_ratio": 1.0},
+            ou={"ou_regime": "TRENDING_NON_STATIONARY", "ou_zscore": -0.1},
+            monte_carlo={"prob_full_sl_pct": 25.0, "prob_hit_tp1_pct": 75.0, "expected_value_r": 0.4},
+            confidence_pct=70.0,
+        )
+        assert knife["allow_trade"] is False
+        assert any("knife" in b.lower() for b in knife["blockers"])
+
+        # I. Verify Volume / Order-Flow Absorption Anti-SL blocker & VPOC/VAH/VAL calculation
+        vol_trap = _build_binary_decision(
+            bias="LONG",
+            trade_gate={"status": "CLEAR", "impulse_3_4_bar_atr": 0.6, "dist_ema21_atr": 0.3},
+            kalman={"kalman_velocity_atr": 0.06, "price_vs_kalman_atr": 0.10},
+            garch={"garch_regime": "NORMAL", "vol_expansion_ratio": 1.0},
+            ou={"ou_regime": "TRENDING_NON_STATIONARY", "ou_zscore": 0.1},
+            monte_carlo={"prob_full_sl_pct": 25.0, "prob_hit_tp1_pct": 75.0, "expected_value_r": 0.4},
+            confidence_pct=70.0,
+            volume_profile={"available": True, "has_real_volume": True, "delta_5bar": -0.52, "rvol_ratio": 1.45},
+        )
+        assert vol_trap["allow_trade"] is False
+        assert any("volume/order-flow" in b.lower() for b in vol_trap["blockers"])
 
         await scanner.stop()
 

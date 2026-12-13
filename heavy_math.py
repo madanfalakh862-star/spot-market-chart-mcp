@@ -405,9 +405,10 @@ def compute_math_tp_targets(
     price_dec: int = 2,
     n_paths: int = 3000,
     horizon_bars: int = 36,
+    volume_profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Derive TP1 (Math Safe), TP2 (Math Structural Core), and TP Max (Math Ceiling) purely from
-    Monte Carlo first-passage MFE quantiles + GARCH(1,1) volatility cones + OU equilibrium + S/R structure.
+    Monte Carlo first-passage MFE quantiles + GARCH(1,1) volatility cones + OU equilibrium + S/R & Volume Profile walls.
     No hardcoded fixed 1:2 / 1:3 R:R ratios.
     """
     is_long = bias == "LONG"
@@ -460,30 +461,41 @@ def compute_math_tp_targets(
         fav_steps = np.where(before_sl, np.maximum(entry_price - path_lows, 0.0), 0.0)
     fav_before_sl = np.max(fav_steps, axis=1)
 
-    # First-passage MFE quantiles across ALL paths before SL:
-    # Q38 => ~62% of paths reach before SL (Safe TP1)
-    # Q58 => ~42% of paths reach before SL (Core TP2)
-    # Q80 => ~20% statistical upper envelope (TP Max)
-    mc_tp1_dist = float(np.quantile(fav_before_sl, 0.38))
-    mc_tp2_dist = float(np.quantile(fav_before_sl, 0.58))
-    mc_tpmax_dist = float(np.quantile(fav_before_sl, 0.80))
+    # First-passage MFE quantiles across ALL paths before SL (v5.0 Reachable Wall-to-Wall):
+    # Q36 => ~64% of paths reach before SL (TP1 Valid Utama — primary high-probability wall)
+    # Q50 => ~50% median MFE before SL (TP2 Realistic Runner)
+    # Q66 => ~34% realistic upper runner envelope (TP Max — reachable, no Q80 dreamland trap)
+    mc_tp1_dist = float(np.quantile(fav_before_sl, 0.36))
+    mc_tp2_dist = float(np.quantile(fav_before_sl, 0.50))
+    mc_tpmax_dist = float(np.quantile(fav_before_sl, 0.66))
     mfe_median = float(np.median(fav_before_sl))
 
-    # GARCH(1,1) multi-bar volatility cones
-    garch_4b = entry_price * sig1 * math.sqrt(4.0) * 1.15
-    garch_12b = entry_price * sig1 * math.sqrt(12.0) * 1.15
-    garch_24b = entry_price * sig1 * math.sqrt(24.0) * 1.25
+    # GARCH(1,1) multi-bar volatility cones (calibrated for realistic intraday reach)
+    garch_4b = entry_price * sig1 * math.sqrt(4.0) * 1.05
+    garch_10b = entry_price * sig1 * math.sqrt(10.0) * 1.05
+    garch_16b = entry_price * sig1 * math.sqrt(16.0) * 1.10
 
-    base_tp1 = 0.65 * mc_tp1_dist + 0.35 * garch_4b if mc_tp1_dist > 0 else garch_4b
-    base_tp2 = 0.65 * mc_tp2_dist + 0.35 * garch_12b if mc_tp2_dist > 0 else garch_12b
-    base_tpmax = 0.65 * mc_tpmax_dist + 0.35 * garch_24b if mc_tpmax_dist > 0 else garch_24b
+    base_tp1 = 0.68 * mc_tp1_dist + 0.32 * garch_4b if mc_tp1_dist > 0 else garch_4b
+    base_tp2 = 0.68 * mc_tp2_dist + 0.32 * garch_10b if mc_tp2_dist > 0 else garch_10b
+    base_tpmax = 0.68 * mc_tpmax_dist + 0.32 * garch_16b if mc_tpmax_dist > 0 else garch_16b
 
-    # Collect ALL structural opposing walls ("tembok pasar"): S/R, swings, FVG, and 20/50/100-bar walls
+    # Collect ALL structural opposing walls ("tembok pasar"): S/R, swings, FVG, Volume Profile (VPOC/VAH/VAL/HVN), and 20/50/100-bar walls
+    vp = volume_profile if isinstance(volume_profile, dict) else {}
     opposing_levels: list[float] = []
     if is_long:
         nr = market_structure.get("nearest_resistance")
         if nr is not None and float(nr) > entry_price:
             opposing_levels.append(float(nr))
+        for w in market_structure.get("resistance_walls") or []:
+            if float(w) > entry_price:
+                opposing_levels.append(float(w))
+        for key in ("vpoc", "vah"):
+            vl = vp.get(key)
+            if vl is not None and float(vl) > entry_price:
+                opposing_levels.append(float(vl))
+        for w in vp.get("hvn_resistance_walls") or []:
+            if float(w) > entry_price:
+                opposing_levels.append(float(w))
         for s in market_structure.get("recent_swing_highs") or []:
             p = float(s["price"])
             if p > entry_price:
@@ -501,6 +513,16 @@ def compute_math_tp_targets(
         ns = market_structure.get("nearest_support")
         if ns is not None and float(ns) < entry_price:
             opposing_levels.append(float(ns))
+        for w in market_structure.get("support_walls") or []:
+            if float(w) < entry_price:
+                opposing_levels.append(float(w))
+        for key in ("vpoc", "val"):
+            vl = vp.get(key)
+            if vl is not None and float(vl) < entry_price:
+                opposing_levels.append(float(vl))
+        for w in vp.get("hvn_support_walls") or []:
+            if float(w) < entry_price:
+                opposing_levels.append(float(w))
         for s in market_structure.get("recent_swing_lows") or []:
             p = float(s["price"])
             if p < entry_price:
@@ -521,9 +543,9 @@ def compute_math_tp_targets(
         if not opposing_dists or (d - opposing_dists[-1]) >= 0.35 * atr_safe:
             opposing_dists.append(d)
 
-    # --- TP1 (Tembok 1 / Rhythm Awal — ZERO sl_dist/RR!) ---
-    tp1_floor = 0.80 * atr_safe
-    tp1_ceil = 4.50 * atr_safe
+    # --- TP1 (TP Valid Utama / Tembok 1 SnR — ZERO sl_dist/RR!) ---
+    tp1_floor = 0.75 * atr_safe
+    tp1_ceil = 2.15 * atr_safe
     tp1_dist = max(tp1_floor, min(tp1_ceil, base_tp1))
     tp1_source = "MC_GARCH_RHYTHM_1"
 
@@ -535,41 +557,41 @@ def compute_math_tp_targets(
             tp1_dist = 0.50 * tp1_dist + 0.50 * ou_dist
             tp1_source = "OU_EQUILIBRIUM_MAGNET"
 
-    # Front-run Wall 1 (Tembok 1) so TP1 fills cleanly before rejection
+    # Front-run Wall 1 (Tembok 1) by 0.16*ATR so TP1 fills cleanly before wall rejection
     for d in opposing_dists:
-        front_run = d - 0.10 * atr_safe
-        if tp1_floor <= front_run <= tp1_dist + 0.65 * atr_safe:
+        front_run = d - 0.16 * atr_safe
+        if tp1_floor <= front_run <= min(tp1_ceil, tp1_dist + 0.45 * atr_safe):
             tp1_dist = front_run
             tp1_source = "TEMBOK_1_SR_FRONT_RUN"
             break
 
-    # --- TP2 (Tembok Utama / Rhythm Inti — ZERO sl_dist/RR!) ---
-    tp2_floor = tp1_dist + 0.70 * atr_safe
-    tp2_ceil = 9.00 * atr_safe
+    # --- TP2 (Tembok Lanjutan / Runner Realistis — ZERO sl_dist/RR!) ---
+    tp2_floor = tp1_dist + 0.45 * atr_safe
+    tp2_ceil = 4.20 * atr_safe
     tp2_dist = max(tp2_floor, min(tp2_ceil, base_tp2))
     tp2_source = "MC_GARCH_RHYTHM_CORE"
 
     structural_tp2_candidates = [
-        d - 0.10 * atr_safe
+        d - 0.14 * atr_safe
         for d in opposing_dists
-        if tp2_floor <= (d - 0.10 * atr_safe) <= tp2_ceil
-        and abs((d - 0.10 * atr_safe) - tp2_dist) <= 0.45 * max(tp2_dist, atr_safe)
+        if tp2_floor <= (d - 0.14 * atr_safe) <= tp2_ceil
+        and abs((d - 0.14 * atr_safe) - tp2_dist) <= 0.45 * max(tp2_dist, atr_safe)
     ]
     if structural_tp2_candidates:
         tp2_dist = min(structural_tp2_candidates, key=lambda x: abs(x - base_tp2))
         tp2_source = "TEMBOK_UTAMA_SWING_SR"
 
-    # --- TP Max (Tembok Akhir / Batas Maksimal Ritme Matematika — ZERO sl_dist/RR!) ---
-    tpmax_floor = tp2_dist + 0.90 * atr_safe
-    tpmax_ceil = 15.0 * atr_safe
+    # --- TP Max (Tembok Akhir Realistis — ZERO sl_dist/RR!) ---
+    tpmax_floor = tp2_dist + 0.55 * atr_safe
+    tpmax_ceil = 6.50 * atr_safe
     tpmax_dist = max(tpmax_floor, min(tpmax_ceil, base_tpmax))
-    tpmax_source = "MC_P80_GARCH_VOL_CONE"
+    tpmax_source = "MC_P66_GARCH_VOL_CONE"
 
     outer_candidates = [
-        d - 0.10 * atr_safe
+        d - 0.14 * atr_safe
         for d in opposing_dists
-        if tpmax_floor <= (d - 0.10 * atr_safe) <= tpmax_ceil
-        and abs((d - 0.10 * atr_safe) - tpmax_dist) <= 0.45 * max(tpmax_dist, atr_safe)
+        if tpmax_floor <= (d - 0.14 * atr_safe) <= tpmax_ceil
+        and abs((d - 0.14 * atr_safe) - tpmax_dist) <= 0.45 * max(tpmax_dist, atr_safe)
     ]
     if outer_candidates:
         tpmax_dist = min(outer_candidates, key=lambda x: abs(x - base_tpmax))
@@ -829,3 +851,188 @@ def compute_pca_factor_decomposition(
         "pc2_secondary_loadings": pc2_loadings,
         "gold_factor_attribution": gold_driver,
     }
+
+
+def compute_volume_snr_profile(
+    opens: np.ndarray,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    volumes: np.ndarray,
+    atr_safe: float,
+    price_dec: int = 2,
+    lookback: int = 120,
+    n_bins: int = 36,
+) -> dict[str, Any]:
+    """Institutional NumPy Volume / Microstructure-Effort SnR Profile & Order-Flow Delta.
+
+    - For real-volume symbols (e.g. BTCUSD via Binance): uses REAL exchange volume.
+    - For OTC Spot FX / XAUUSD (where feed volume == 0): uses an honest OHLC microstructure
+      effort-absorption proxy (normalized True Range weighted by rejection-wick absorption),
+      explicitly tagged as `OHLC_EFFORT_PROXY`.
+
+    Outputs:
+    - `vpoc`: Volume Point of Control (strongest institutional SnR magnet/wall)
+    - `vah` / `val`: 70% Value Area High / Low (upper & lower structural walls)
+    - `hvn_support_walls` / `hvn_resistance_walls`: High-Volume Node liquidity walls for entry & anti-sweep SL
+    - `vwap` / `vwap_zscore_atr`: Rolling 48-bar Volume/Effort-Weighted Average Price
+    - `delta_5bar`: Normalized Close-Location-Value (CLV) signed order-flow pressure in [-1, +1]
+    - `rvol_ratio`: Current 3-bar relative volume/effort vs 20-bar baseline
+    """
+    n = len(closes)
+    if n < 10 or atr_safe <= 0:
+        last_c = float(closes[-1]) if n else 0.0
+        return {
+            "available": False,
+            "has_real_volume": False,
+            "volume_source": "INSUFFICIENT_DATA",
+            "vpoc": _safe_round(last_c, price_dec),
+            "vah": _safe_round(last_c, price_dec),
+            "val": _safe_round(last_c, price_dec),
+            "vwap": _safe_round(last_c, price_dec),
+            "vwap_zscore_atr": 0.0,
+            "hvn_support_walls": [],
+            "hvn_resistance_walls": [],
+            "delta_5bar": 0.0,
+            "rvol_ratio": 1.0,
+            "order_flow_state": "BALANCED_FLOW",
+        }
+
+    w = min(lookback, n)
+    op = opens[-w:]
+    hi = highs[-w:]
+    lo = lows[-w:]
+    cl = closes[-w:]
+    vol = volumes[-w:] if len(volumes) >= w else np.zeros(w, dtype=np.float64)
+    last_close = float(cl[-1])
+
+    has_real_volume = bool(np.sum(vol > 0.0) >= max(5, int(w * 0.25)))
+    if has_real_volume:
+        eff = np.maximum(vol, 1e-9)
+        vol_source = "REAL_EXCHANGE_VOLUME"
+    else:
+        bar_rng = np.maximum(hi - lo, atr_safe * 0.05)
+        body = np.abs(cl - op)
+        wick = np.maximum(bar_rng - body, 0.0)
+        eff = (bar_rng / max(atr_safe, 1e-9)) * (1.0 + 0.55 * (wick / bar_rng))
+        eff = np.maximum(eff, 1e-6)
+        vol_source = "OHLC_EFFORT_PROXY"
+
+    p_min = float(np.min(lo))
+    p_max = float(np.max(hi))
+    span = p_max - p_min
+    if span <= 1e-9:
+        return {
+            "available": False,
+            "has_real_volume": has_real_volume,
+            "volume_source": vol_source,
+            "vpoc": _safe_round(last_close, price_dec),
+            "vah": _safe_round(last_close, price_dec),
+            "val": _safe_round(last_close, price_dec),
+            "vwap": _safe_round(last_close, price_dec),
+            "vwap_zscore_atr": 0.0,
+            "hvn_support_walls": [],
+            "hvn_resistance_walls": [],
+            "delta_5bar": 0.0,
+            "rvol_ratio": 1.0,
+            "order_flow_state": "BALANCED_FLOW",
+        }
+
+    # Distribute each bar's volume/effort across the price bins spanned by [low, high]
+    edges = np.linspace(p_min, p_max, n_bins + 1)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    profile = np.zeros(n_bins, dtype=np.float64)
+    lo_idx = np.clip(np.floor((lo - p_min) / span * n_bins).astype(int), 0, n_bins - 1)
+    hi_idx = np.clip(np.floor((hi - p_min) / span * n_bins).astype(int), 0, n_bins - 1)
+    for k_i in range(w):
+        a_idx = int(lo_idx[k_i])
+        b_idx = int(hi_idx[k_i])
+        cnt = b_idx - a_idx + 1
+        profile[a_idx : b_idx + 1] += float(eff[k_i]) / cnt
+
+    # 1. VPOC & 70% Value Area (VAH / VAL)
+    poc_idx = int(np.argmax(profile))
+    vpoc = float(centers[poc_idx])
+    total_mass = float(np.sum(profile))
+    target_mass = 0.70 * total_mass
+    acc = float(profile[poc_idx])
+    left = poc_idx
+    right = poc_idx
+    while acc < target_mass and (left > 0 or right < n_bins - 1):
+        l_val = float(profile[left - 1]) if left > 0 else -1.0
+        r_val = float(profile[right + 1]) if right < n_bins - 1 else -1.0
+        if l_val >= r_val and left > 0:
+            left -= 1
+            acc += l_val
+        elif right < n_bins - 1:
+            right += 1
+            acc += r_val
+        else:
+            break
+    val_px = float(edges[left])
+    vah_px = float(edges[right + 1])
+
+    # 2. High-Volume Nodes (HVN institutional walls) separated by >= 0.45 * ATR
+    mean_bin = total_mass / n_bins
+    hvn_raw: list[tuple[float, float]] = []
+    for idx in range(n_bins):
+        cur_m = float(profile[idx])
+        l_m = float(profile[idx - 1]) if idx > 0 else 0.0
+        r_m = float(profile[idx + 1]) if idx < n_bins - 1 else 0.0
+        if cur_m >= 1.25 * mean_bin and cur_m >= l_m and cur_m >= r_m:
+            hvn_raw.append((float(centers[idx]), cur_m))
+    hvn_raw.sort(key=lambda x: x[1], reverse=True)
+    hvn_dedup: list[float] = []
+    for px_lvl, _ in hvn_raw:
+        if all(abs(px_lvl - ex) >= 0.45 * atr_safe for ex in hvn_dedup):
+            hvn_dedup.append(px_lvl)
+        if len(hvn_dedup) >= 6:
+            break
+
+    hvn_support = sorted([lvl for lvl in hvn_dedup if lvl < last_close], reverse=True)[:4]
+    hvn_resistance = sorted([lvl for lvl in hvn_dedup if lvl > last_close])[:4]
+
+    # 3. Rolling 48-bar Institutional VWAP
+    vw = min(48, w)
+    tp_vw = (hi[-vw:] + lo[-vw:] + cl[-vw:]) / 3.0
+    eff_vw = eff[-vw:]
+    vwap = float(np.sum(tp_vw * eff_vw) / max(float(np.sum(eff_vw)), 1e-9))
+    vwap_z = (last_close - vwap) / max(atr_safe, 1e-9)
+
+    # 4. Signed CLV Order-Flow Delta (5-bar) & Relative Volume (RVOL 3 vs 20)
+    bar_span = np.maximum(hi - lo, 1e-9)
+    clv = ((cl - lo) - (hi - cl)) / bar_span  # [-1, +1]
+    signed_flow = clv * eff
+    d_win = min(5, w)
+    delta_5bar = float(np.sum(signed_flow[-d_win:]) / max(float(np.sum(eff[-d_win:])), 1e-9))
+    rvol_short = float(np.mean(eff[-min(3, w):]))
+    rvol_base = float(np.mean(eff[-min(20, w):]))
+    rvol_ratio = rvol_short / max(rvol_base, 1e-9)
+
+    if delta_5bar >= 0.35 and rvol_ratio >= 1.10:
+        flow_state = "STRONG_BUY_PRESSURE"
+    elif delta_5bar <= -0.35 and rvol_ratio >= 1.10:
+        flow_state = "STRONG_SELL_PRESSURE"
+    elif delta_5bar >= 0.15:
+        flow_state = "BUY_ABSORPTION"
+    elif delta_5bar <= -0.15:
+        flow_state = "SELL_ABSORPTION"
+    else:
+        flow_state = "BALANCED_FLOW"
+
+    return {
+        "available": True,
+        "has_real_volume": has_real_volume,
+        "volume_source": vol_source,
+        "vpoc": _safe_round(vpoc, price_dec),
+        "vah": _safe_round(vah_px, price_dec),
+        "val": _safe_round(val_px, price_dec),
+        "vwap": _safe_round(vwap, price_dec),
+        "vwap_zscore_atr": _safe_round(vwap_z, 2),
+        "hvn_support_walls": [_safe_round(x, price_dec) for x in hvn_support],
+        "hvn_resistance_walls": [_safe_round(x, price_dec) for x in hvn_resistance],
+        "delta_5bar": _safe_round(delta_5bar, 3),
+        "rvol_ratio": _safe_round(rvol_ratio, 2),
+        "order_flow_state": flow_state,
+    }
+
