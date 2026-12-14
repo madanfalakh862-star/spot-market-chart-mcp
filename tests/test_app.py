@@ -2243,5 +2243,90 @@ async def test_snr_wall_headroom_and_active_trade_lock_lifecycle(
         await scanner.stop()
 
 
+def test_xauusd_v54_price_action_micro_guard_and_direct_now_preserves_btcusd() -> None:
+    """Verify v5.4 Gold/FX 3-Law Price-Action Micro Guard + Direct-NOW discipline while keeping BTCUSD unchanged."""
+    from quant_engine import _build_binary_decision
+
+    base_short = dict(
+        bias="SHORT",
+        trade_gate={"status": "CLEAR", "impulse_3_4_bar_atr": -0.7, "dist_ema21_atr": -0.4},
+        kalman={"kalman_velocity_atr": -0.08, "price_vs_kalman_atr": -0.10},
+        garch={"garch_regime": "NORMAL", "vol_expansion_ratio": 0.9},
+        ou={"ou_regime": "TRENDING_NON_STATIONARY", "ou_zscore": 0.2},
+        monte_carlo={"prob_full_sl_pct": 28.0, "prob_hit_tp1_pct": 72.0, "expected_value_r": 0.35},
+        confidence_pct=75.0,
+        recommended_entry_mode="MARKET_NOW",
+        volume_profile={"available": True, "has_real_volume": False, "delta_5bar": -0.2, "rvol_ratio": 1.1},
+        market_unit=10.0,
+    )
+
+    # 1. Law 1: 3 consecutive green candles block XAUUSD SHORT
+    three_green = [
+        {"open": 3700.0, "high": 3702.0, "low": 3699.5, "close": 3701.0},
+        {"open": 3701.0, "high": 3703.0, "low": 3700.5, "close": 3702.5},
+        {"open": 3702.5, "high": 3705.0, "low": 3702.0, "close": 3704.0},
+    ]
+    res_3g = _build_binary_decision(**base_short, symbol="XAUUSD", recent_candles=three_green)
+    assert res_3g["allow_trade"] is False
+    assert any("3 consecutive green" in b.lower() for b in res_3g["blockers"])
+
+    # 2. Law 2: Bullish demand-sweep hammer blocks XAUUSD SHORT
+    hammer_bars = [
+        {"open": 3710.0, "high": 3712.0, "low": 3705.0, "close": 3706.0},
+        {"open": 3706.0, "high": 3707.0, "low": 3703.0, "close": 3704.0},
+        {"open": 3704.0, "high": 3705.5, "low": 3696.0, "close": 3705.0},  # 84% lower wick!
+    ]
+    res_ham = _build_binary_decision(**base_short, symbol="XAUUSD", recent_candles=hammer_bars)
+    assert res_ham["allow_trade"] is False
+    assert any("hammer" in b.lower() for b in res_ham["blockers"])
+
+    # 3. Law 3: Unreclaimed massive bearish dump blocks XAUUSD LONG
+    base_long = dict(
+        base_short,
+        bias="LONG",
+        kalman={"kalman_velocity_atr": 0.08, "price_vs_kalman_atr": 0.10},
+        volume_profile={"available": True, "has_real_volume": False, "delta_5bar": 0.2, "rvol_ratio": 1.1},
+    )
+    dump_bars = [
+        {"open": 3770.0, "high": 3788.0, "low": 3769.0, "close": 3786.0},
+        {"open": 3786.0, "high": 3787.0, "low": 3767.0, "close": 3769.0},  # -1.70u dump!
+        {"open": 3769.0, "high": 3774.0, "low": 3768.0, "close": 3772.5},  # tiny bounce, unreclaimed
+    ]
+    res_dump = _build_binary_decision(**base_long, symbol="XAUUSD", recent_candles=dump_bars)
+    assert res_dump["allow_trade"] is False
+    assert any("unreclaimed bearish dump" in b.lower() for b in res_dump["blockers"])
+
+    # 4. Direct-NOW Guard: XAUUSD LIMIT_PULLBACK is blocked while clean XAUUSD MARKET_NOW passes
+    clean_bear = [
+        {"open": 3720.0, "high": 3721.0, "low": 3711.0, "close": 3712.0},
+        {"open": 3712.0, "high": 3714.0, "low": 3710.0, "close": 3711.5},
+        {"open": 3711.5, "high": 3715.0, "low": 3710.5, "close": 3711.8},  # upper rejection wick (with SHORT!)
+    ]
+    res_xau_now = _build_binary_decision(**base_short, symbol="XAUUSD", recent_candles=clean_bear)
+    assert res_xau_now["allow_trade"] is True
+    assert res_xau_now["decision"] == "EXECUTE_SHORT_NOW"
+
+    res_xau_lim = _build_binary_decision(
+        **{**base_short, "recommended_entry_mode": "LIMIT_PULLBACK"},
+        symbol="XAUUSD",
+        recent_candles=clean_bear,
+    )
+    assert res_xau_lim["allow_trade"] is False
+    assert any("direct-now" in b.lower() for b in res_xau_lim["blockers"])
+
+    # 5. BTCUSD invariance: real Binance volume pair keeps both LIMIT and NOW 100% intact
+    res_btc_lim = _build_binary_decision(
+        **{
+            **base_short,
+            "recommended_entry_mode": "LIMIT_PULLBACK",
+            "volume_profile": {"available": True, "has_real_volume": True, "delta_5bar": -0.25, "rvol_ratio": 1.1},
+        },
+        symbol="BTCUSD",
+        recent_candles=three_green,
+    )
+    assert res_btc_lim["allow_trade"] is True
+    assert res_btc_lim["decision"] == "EXECUTE_SHORT_LIMIT"
+
+
 
 

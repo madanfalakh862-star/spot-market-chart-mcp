@@ -1128,12 +1128,12 @@ def _build_sniper_execution_plan(
     garch_buf = garch_1bar_px * (1.05 if is_trending else 0.85) if garch_1bar_px > 0 else 0.0
     min_buf_mult = 0.45 if is_mean_rev else (0.50 if is_btc else 0.58)
     wall_buf = max(min_buf_mult * market_unit, min(1.25 * market_unit, garch_buf))
-    if is_mean_rev:
-        sl_min_mult, sl_max_mult = (1.15, 2.35)
-    elif is_btc:
-        sl_min_mult, sl_max_mult = (1.35, 2.75)
+    if is_btc:
+        sl_min_mult, sl_max_mult = (1.15, 2.35) if is_mean_rev else (1.35, 2.75)
+    elif is_mean_rev:
+        sl_min_mult, sl_max_mult = (1.15, 1.95)
     else:
-        sl_min_mult, sl_max_mult = (1.45, 2.90)
+        sl_min_mult, sl_max_mult = (1.45, 2.05)
 
     # Regime-Adaptive MARKET_NOW reach: wider in TRENDING so confirmed Gold/BTC moves don't get left behind!
     now_reach_unit = 1.15 if is_trending else (0.60 if is_mean_rev else 0.85)
@@ -1205,23 +1205,25 @@ def _build_sniper_execution_plan(
             (min(opp_walls_live) - last_close) / market_unit if opp_walls_live else 2.5
         )
 
-        # Market-Sync Entry Decision: prefer MARKET_NOW on confirmed momentum/wall bounce (eliminates missed limits!)
+        # Market-Sync Entry Decision: in 5s Live Radar, execute MARKET_NOW whenever within adaptive reach
+        # & clean live headroom (eliminates frustrating missed LIMITs like XAUUSD running straight to TP1 in 49s!)
         if trade_gate_status.startswith("NO_TRADE"):
             recommended_entry_mode = "NO_ORDER"
             entry_active = preferred_entry
         elif (
-            (trade_gate_status == "CLEAR" and -0.25 <= dist_to_wall_atr <= now_reach_unit and live_headroom_atr >= now_headroom_min)
-            or (trade_gate_status == "WAIT_PULLBACK" and -0.20 <= dist_to_wall_atr <= 0.30 and live_headroom_atr >= now_headroom_min)
+            trade_gate_status in {"CLEAR", "WAIT_PULLBACK"}
+            and -0.25 <= dist_to_wall_atr <= now_reach_unit
+            and live_headroom_atr >= now_headroom_min
         ):
             recommended_entry_mode = "MARKET_NOW"
             entry_active = last_close
         else:
             recommended_entry_mode = "LIMIT_PULLBACK"
-            # Keep sniper limit tight (never stranded far behind price)
-            max_pullback = last_close - 0.40 * market_unit
+            # Keep sniper limit ultra-tight (<= 0.30 unit) so it fills cleanly or cancels fast
+            max_pullback = last_close - 0.30 * market_unit
             preferred_entry = max(preferred_entry, max_pullback)
-            zone_high = min(last_close, max(zone_high, preferred_entry + 0.12 * market_unit))
-            zone_low = min(zone_high, preferred_entry - 0.15 * market_unit)
+            zone_high = min(last_close, max(zone_high, preferred_entry + 0.10 * market_unit))
+            zone_low = min(zone_high, preferred_entry - 0.12 * market_unit)
             entry_active = preferred_entry
 
         opp_walls_entry = [
@@ -1326,23 +1328,25 @@ def _build_sniper_execution_plan(
             (last_close - max(opp_walls_live)) / market_unit if opp_walls_live else 2.5
         )
 
-        # Market-Sync Entry Decision: prefer MARKET_NOW on confirmed momentum/wall bounce (eliminates missed limits!)
+        # Market-Sync Entry Decision: in 5s Live Radar, execute MARKET_NOW whenever within adaptive reach
+        # & clean live headroom (eliminates frustrating missed LIMITs like XAUUSD running straight to TP1 in 49s!)
         if trade_gate_status.startswith("NO_TRADE"):
             recommended_entry_mode = "NO_ORDER"
             entry_active = preferred_entry
         elif (
-            (trade_gate_status == "CLEAR" and -0.25 <= dist_to_wall_atr <= now_reach_unit and live_headroom_atr >= now_headroom_min)
-            or (trade_gate_status == "WAIT_PULLBACK" and -0.20 <= dist_to_wall_atr <= 0.30 and live_headroom_atr >= now_headroom_min)
+            trade_gate_status in {"CLEAR", "WAIT_PULLBACK"}
+            and -0.25 <= dist_to_wall_atr <= now_reach_unit
+            and live_headroom_atr >= now_headroom_min
         ):
             recommended_entry_mode = "MARKET_NOW"
             entry_active = last_close
         else:
             recommended_entry_mode = "LIMIT_PULLBACK"
-            # Keep sniper limit tight (never stranded far behind price)
-            max_pullback = last_close + 0.40 * market_unit
+            # Keep sniper limit ultra-tight (<= 0.30 unit) so it fills cleanly or cancels fast
+            max_pullback = last_close + 0.30 * market_unit
             preferred_entry = min(preferred_entry, max_pullback)
-            zone_low = max(last_close, min(zone_low, preferred_entry - 0.12 * market_unit))
-            zone_high = max(zone_low, preferred_entry + 0.15 * market_unit)
+            zone_low = max(last_close, min(zone_low, preferred_entry - 0.10 * market_unit))
+            zone_high = max(zone_low, preferred_entry + 0.12 * market_unit)
             entry_active = preferred_entry
 
         opp_walls_entry = [
@@ -1426,6 +1430,59 @@ def _build_sniper_execution_plan(
     }
 
 
+def _detect_price_action_micro_trap(
+    bias: str,
+    recent_candles: list[dict[str, Any]] | None,
+    market_unit: float | None,
+) -> str | None:
+    """Detect institutional candlestick microstructure traps on zero-volume FX/XAUUSD feeds.
+
+    3 first-principles price-action laws (zero curve-fitting):
+      1. 3-Bar Counter-Momentum Reversal: never SHORT into 3 straight green closes or LONG into 3 straight red closes.
+      2. Opposing Liquidity-Sweep Hammer / Shooting Star: never SHORT on a bullish demand-sweep hammer
+         (lower wick >= 55%, upper wick <= 25%) or LONG beneath a bearish supply-sweep shooting star.
+      3. Unreclaimed Counter-Engulfing Shock: never LONG right after a >= 1.35x unit bearish dump bar
+         (or SHORT after a >= 1.35x unit bullish surge bar) that has not been reclaimed.
+    """
+    if not recent_candles or len(recent_candles) < 3 or market_unit is None or market_unit <= 0:
+        return None
+
+    b0, b1, b2 = recent_candles[-3], recent_candles[-2], recent_candles[-1]
+    bodies = [float(b["close"]) - float(b["open"]) for b in (b0, b1, b2)]
+    unit = float(market_unit)
+
+    # Law 1: 3 consecutive opposing closed candles
+    if bias == "SHORT" and all(x > 0.0 for x in bodies):
+        return "Price-Action Micro Guard: 3 consecutive green candles opposing SHORT (micro reversal active)."
+    if bias == "LONG" and all(x < 0.0 for x in bodies):
+        return "Price-Action Micro Guard: 3 consecutive red candles opposing LONG (micro reversal active)."
+
+    # Law 2: Opposing liquidity-sweep hammer / shooting star on latest bar
+    rng2 = max(float(b2["high"]) - float(b2["low"]), 1e-9)
+    up_w2 = (float(b2["high"]) - max(float(b2["open"]), float(b2["close"]))) / rng2
+    dn_w2 = (min(float(b2["open"]), float(b2["close"])) - float(b2["low"])) / rng2
+    if bias == "SHORT" and bodies[2] >= 0.0 and dn_w2 >= 0.55 and up_w2 <= 0.25 and rng2 >= 0.25 * unit:
+        return (
+            f"Price-Action Micro Guard: bullish demand-sweep hammer (lower wick {dn_w2*100:.0f}%) opposes SHORT."
+        )
+    if bias == "LONG" and bodies[2] <= 0.0 and up_w2 >= 0.55 and dn_w2 <= 0.25 and rng2 >= 0.25 * unit:
+        return (
+            f"Price-Action Micro Guard: bearish supply-sweep shooting star (upper wick {up_w2*100:.0f}%) opposes LONG."
+        )
+
+    # Law 3: Unreclaimed massive counter-engulfing shock bar on b[-2]
+    if bias == "LONG" and bodies[1] <= -1.35 * unit and float(b2["close"]) < float(b1["open"]) - 0.30 * abs(bodies[1]):
+        return (
+            f"Price-Action Micro Guard: unreclaimed bearish dump ({bodies[1]/unit:+.2f}u) opposes LONG."
+        )
+    if bias == "SHORT" and bodies[1] >= 1.35 * unit and float(b2["close"]) > float(b1["open"]) + 0.30 * abs(bodies[1]):
+        return (
+            f"Price-Action Micro Guard: unreclaimed bullish surge ({bodies[1]/unit:+.2f}u) opposes SHORT."
+        )
+
+    return None
+
+
 def _build_binary_decision(
     bias: str,
     trade_gate: dict[str, Any],
@@ -1442,8 +1499,11 @@ def _build_binary_decision(
     volume_profile: dict[str, Any] | None = None,
     last_bar_body_atr: float | None = None,
     last_bar_clv: float | None = None,
+    symbol: str | None = None,
+    recent_candles: list[dict[str, Any]] | None = None,
+    market_unit: float | None = None,
 ) -> dict[str, Any]:
-    """Strict binary Heavy-Math Wall-to-Wall Signal Gate v5.1 (ZERO R:R / ZERO EV veto, Anti-Trainwreck + Anti-SL)."""
+    """Strict binary Heavy-Math Wall-to-Wall Signal Gate v5.4 (ZERO R:R / ZERO EV veto, Anti-Trainwreck + Anti-SL + Gold/FX Direct-NOW)."""
     blockers: list[str] = []
     gate_status = str(trade_gate.get("status") or "CLEAR")
     if gate_status == "NO_TRADE_VOLATILITY_SHOCK":
@@ -1468,6 +1528,19 @@ def _build_binary_decision(
         elif bias == "LONG" and (lb <= -0.30 or (lb <= -0.15 and clv <= -0.65)):
             blockers.append(
                 f"Anti-Trainwreck LONG guard: active candle dumping strongly bearish ({lb:+.2f}x ATR, CLV {clv:+.2f})."
+            )
+
+    # Zero-Volume Spot Gold/FX Microstructure & Direct-NOW Discipline (keeps BTCUSD 100% unchanged!)
+    sym_u = str(symbol or "").upper()
+    has_real_vol_flag = bool(isinstance(volume_profile, dict) and volume_profile.get("has_real_volume"))
+    is_non_crypto_spot = bool(sym_u) and sym_u != "BTCUSD" and not has_real_vol_flag
+    if is_non_crypto_spot:
+        pa_trap = _detect_price_action_micro_trap(bias, recent_candles, market_unit)
+        if pa_trap:
+            blockers.append(pa_trap)
+        if recommended_entry_mode != "MARKET_NOW":
+            blockers.append(
+                f"{sym_u} Direct-NOW Guard: tunggu harga sync dengan tembok SnR untuk eksekusi BUY/SELL SEKARANG (hindari limit ketinggalan / adverse fill)."
             )
 
     # Anti-Climax Exhaustion Guard: block even LIMIT orders immediately after extreme spike/crash climaxes
@@ -2176,6 +2249,9 @@ def compute_quant_analysis(
         volume_profile=volume_profile,
         last_bar_body_atr=last_bar_body_atr,
         last_bar_clv=last_bar_clv,
+        symbol=symbol,
+        recent_candles=candles[-3:],
+        market_unit=float(sniper_execution_plan.get("adaptive_market_unit") or atr_safe),
     )
     if not binary_decision["allow_trade"]:
         sniper_execution_plan["order_type"] = "NO_ORDER"
