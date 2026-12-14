@@ -1540,6 +1540,11 @@ def test_math_derived_tp_targets_and_now_vs_limit_classification() -> None:
     assert sniper["tp_max_math_source"] != "BASELINE_ATR"
     assert sniper["tp1_math"] < sniper["tp2_math"] < sniper["tp_max_math"]
     assert 0.0 <= mc["prob_hit_tp_max_pct"] <= mc["prob_hit_tp1_pct"] <= 100.0
+    kde_z = rep["heavy_math"]["kde_snr_zones"]
+    assert kde_z["available"] is True
+    assert len(kde_z["support_zones"]) >= 1
+    assert 0.0 <= kde_z["support_zones"][0]["strength_score"] <= 100.0
+    assert rep["heavy_math"]["volume_snr_profile"]["available"] is True
 
     # Verify NOW vs LIMIT binary decision differentiation
     common_args = dict(
@@ -2090,11 +2095,11 @@ async def test_snr_wall_headroom_and_active_trade_lock_lifecycle(
         assert ev_fill["event"] == "LIMIT_FILLED"
         assert "LIMIT TERJEMPUT" in sent_alerts[-1]["text"]
 
-        # Move 70% toward TP1 (3748 -> 3736.8 = +11.2 / 16.0 = 70%) -> activates Profit Shield BE+!
+        # Move 70% toward TP1 (3748 -> 3736.8 = +11.2 / 16.0 = 70%) -> activates Profit Shield locking +35% profit!
         ev_shield = await scanner.evaluate_active_trade_tick("BTCUSD", 3736.8, send_alerts=True)
         assert ev_shield["event"] == "PROFIT_SHIELD_ON"
         assert ev_shield["trade"]["shield_active"] is True
-        assert ev_shield["trade"]["current_sl"] == 3747.0
+        assert ev_shield["trade"]["current_sl"] <= 3745.0  # locks >= +35% of +11.2 gain (~3744.08), better than BE 3747!
         assert "PROFIT SHIELD AKTIF" in sent_alerts[-1]["text"]
 
         # Hit TP1 (3731.5 <= 3732.0) -> locks dynamic Profit Lock SL at +65% gain (3737.28), NOT $0 BE!
@@ -2207,7 +2212,7 @@ async def test_snr_wall_headroom_and_active_trade_lock_lifecycle(
         assert knife["allow_trade"] is False
         assert any("knife" in b.lower() for b in knife["blockers"])
 
-        # I. Verify Volume / Order-Flow Absorption Anti-SL blocker & VPOC/VAH/VAL calculation
+        # I. Verify Volume / Order-Flow Absorption Anti-SL blocker & Anti-Trainwreck Live-Candle blocker
         vol_trap = _build_binary_decision(
             bias="LONG",
             trade_gate={"status": "CLEAR", "impulse_3_4_bar_atr": 0.6, "dist_ema21_atr": 0.3},
@@ -2220,6 +2225,20 @@ async def test_snr_wall_headroom_and_active_trade_lock_lifecycle(
         )
         assert vol_trap["allow_trade"] is False
         assert any("volume/order-flow" in b.lower() for b in vol_trap["blockers"])
+
+        trainwreck = _build_binary_decision(
+            bias="SHORT",
+            trade_gate={"status": "CLEAR", "impulse_3_4_bar_atr": -0.8, "dist_ema21_atr": -0.5},
+            kalman={"kalman_velocity_atr": -0.09, "price_vs_kalman_atr": -0.10},
+            garch={"garch_regime": "NORMAL", "vol_expansion_ratio": 1.0},
+            ou={"ou_regime": "TRENDING_NON_STATIONARY", "ou_zscore": -0.1},
+            monte_carlo={"prob_full_sl_pct": 30.0, "prob_hit_tp1_pct": 70.0, "expected_value_r": 0.35},
+            confidence_pct=82.0,
+            last_bar_body_atr=0.85,  # Roaring green reversal bar (+0.85x ATR)!
+            last_bar_clv=0.82,
+        )
+        assert trainwreck["allow_trade"] is False
+        assert any("anti-trainwreck" in b.lower() for b in trainwreck["blockers"])
 
         await scanner.stop()
 

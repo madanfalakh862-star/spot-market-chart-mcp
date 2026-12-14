@@ -290,6 +290,19 @@ def format_telegram_signal_message(
         lines.append(
             f"• Volume SnR ({vol_tag}): VPOC <code>{vp.get('vpoc')}</code> | VA <code>{vp.get('val')}–{vp.get('vah')}</code> | Flow <code>{vp.get('order_flow_state')}</code> (RVOL <code>{vp.get('rvol_ratio')}x</code>)"
         )
+    kde_snr = (quant_h1.get("heavy_math") or {}).get("kde_snr_zones") or {}
+    if kde_snr.get("available"):
+        ksup = kde_snr.get("nearest_support_zone")
+        kres = kde_snr.get("nearest_resistance_zone")
+        parts: list[str] = []
+        if isinstance(ksup, dict):
+            flp = " Flip" if ksup.get("is_sr_flip") else ""
+            parts.append(f"Sup <code>{ksup.get('price')}</code> ({ksup.get('touches')}×{flp} · Skor {int(ksup.get('strength_score') or 0)})")
+        if isinstance(kres, dict):
+            flp = " Flip" if kres.get("is_sr_flip") else ""
+            parts.append(f"Res <code>{kres.get('price')}</code> ({kres.get('touches')}×{flp} · Skor {int(kres.get('strength_score') or 0)})")
+        if parts:
+            lines.append(f"• Tembok SnR KDE: {' | '.join(parts)}")
     if driver_names:
         lines.append(f"• Top Drivers: <code>{driver_names}</code>")
 
@@ -1022,10 +1035,11 @@ class AutoScannerService:
             tf_sec = TIMEFRAMES.get(str(trade["timeframe"]), {"seconds": 900})["seconds"]
             touched = (fill_touch <= entry) if is_long else (fill_touch >= entry)
             if not touched:
-                # Price ran to TP1 without ever pulling back to the SnR limit wall -> setup void
-                if _crossed_favorable(tp1):
+                # Auto-cancel fast if price already ran >= 60% toward TP1 or 4 bars elapsed (kills stale-limit SL traps!)
+                runaway_lvl = (entry + 0.60 * tp1_dist) if is_long else (entry - 0.60 * tp1_dist)
+                if _crossed_favorable(runaway_lvl):
                     return await _close("CANCEL_TP1_MISSED", px)
-                if (now - float(trade["opened_at"])) >= (16 * float(tf_sec)):
+                if (now - float(trade["opened_at"])) >= (4 * float(tf_sec)):
                     return await _close("CANCEL_EXPIRED", px)
                 self._save_state()
                 return {"locked": True, "event": None, "trade": dict(trade)}
@@ -1052,7 +1066,18 @@ class AutoScannerService:
                 raw_lvl = max(raw_lvl, ex_f) if is_long else min(raw_lvl, ex_f)
             return round(raw_lvl, dec)
 
-        # 1. Adverse stop check FIRST (conservative MT5 semantics: SL / Profit Shield BE+ / Profit Lock Trail)
+        def _compute_shield_lock_level() -> float:
+            be_lvl = float(trade["be_stop"])
+            shield_gain = 0.35 * peak_fav
+            raw_lvl = (entry + shield_gain) if is_long else (entry - shield_gain)
+            # Always at least as protective as be_stop, and monotonically improving
+            raw_lvl = max(raw_lvl, be_lvl) if is_long else min(raw_lvl, be_lvl)
+            cur = float(trade["current_sl"])
+            if trade.get("shield_active"):
+                raw_lvl = max(raw_lvl, cur) if is_long else min(raw_lvl, cur)
+            return round(raw_lvl, dec)
+
+        # 1. Adverse stop check FIRST (conservative MT5 semantics: SL / Profit Shield Lock / Profit Lock Trail)
         if trade["tp1_hit"]:
             lock_lvl = trade.get("profit_lock_sl")
             if lock_lvl is not None:
@@ -1062,13 +1087,17 @@ class AutoScannerService:
             elif _crossed_adverse(float(trade["be_stop"])):
                 return await _close("BE_HIT", float(trade["be_stop"]))
         elif trade.get("shield_active"):
-            if _crossed_adverse(float(trade["be_stop"])):
-                return await _close("BE_HIT", float(trade["be_stop"]))
+            shield_lvl = float(trade.get("current_sl") or trade["be_stop"])
+            if _crossed_adverse(shield_lvl):
+                ev_nm = "PROFIT_LOCK_HIT" if (
+                    (shield_lvl > float(trade["be_stop"])) if is_long else (shield_lvl < float(trade["be_stop"]))
+                ) else "BE_HIT"
+                return await _close(ev_nm, shield_lvl)
         else:
             if _crossed_adverse(float(trade["initial_sl"])):
                 return await _close("SL_HIT", float(trade["initial_sl"]))
 
-        # 2. Favorable milestones: TP Max -> TP1 (+Profit Lock) -> Profit Shield (65% TP1) -> TP2
+        # 2. Favorable milestones: TP Max -> TP1 (+Profit Lock) -> Profit Shield (65% TP1, +35% peak lock) -> TP2
         if _crossed_favorable(tp_max):
             trade["tp1_hit"] = True
             trade["tp2_hit"] = True
@@ -1083,13 +1112,18 @@ class AutoScannerService:
             await _emit("TP1_HIT", tp1)
         elif (not trade["tp1_hit"]) and (not trade.get("shield_active")) and peak_fav >= 0.65 * tp1_dist:
             trade["shield_active"] = True
-            trade["current_sl"] = float(trade["be_stop"])
+            shield_lvl = _compute_shield_lock_level()
+            trade["current_sl"] = shield_lvl
+            trade["be_stop"] = shield_lvl
             await _emit("PROFIT_SHIELD_ON", favorable)
         elif trade["tp1_hit"]:
             # Continuously trail profit lock upward as price moves higher toward TP2/TP Max
             lock_lvl = _compute_profit_lock_level()
             trade["profit_lock_sl"] = lock_lvl
             trade["current_sl"] = lock_lvl
+        elif trade.get("shield_active"):
+            shield_lvl = _compute_shield_lock_level()
+            trade["current_sl"] = shield_lvl
 
         if not trade["tp2_hit"] and _crossed_favorable(tp2):
             trade["tp2_hit"] = True
@@ -1111,7 +1145,7 @@ class AutoScannerService:
     ) -> dict[str, Any]:
         """Run Heavy-Math Live Reversal & Early-Cut Guard on an ACTIVE locked trade (0 extra TD credits).
 
-        - If in profit (>= 25% TP1 gain or post-TP1) AND Kalman + 60-formula composite flip against trade
+        - If in profit (>= 25% TP1 gain or post-TP1) AND Kalman + 60-formula composite / Volume / Live Candle flip against trade
           -> sends REVERSAL_PROFIT_CLOSE ("BALIK ARAH — CLOSE & AMANKAN PROFIT SEKARANG!") and unlocks.
         - If in drawdown (-35% to -92% of SL distance) after >= 1 bar AND hard structural reversal hits
           -> sends EARLY_CUT_REVERSAL ("BAHAYA BALIK ARAH — CUT LOSS LEBIH AWAL SEBELUM SL!") and unlocks.
@@ -1136,16 +1170,19 @@ class AutoScannerService:
         hm = quant_rep.get("heavy_math") or {}
         kf = hm.get("kalman_filter") or {}
         vp = hm.get("volume_snr_profile") or {}
+        cc = quant_rep.get("candle_confirmation") or {}
         l_kv = float(kf.get("kalman_velocity_atr") or 0.0)
         l_state = str(kf.get("trend_state") or "")
         l_delta = float(vp.get("delta_5bar") or 0.0)
         l_rvol = float(vp.get("rvol_ratio") or 1.0)
+        l_body = float(cc.get("last_bar_body_atr") or 0.0)
         vol_opp = (l_delta <= -0.45 and l_rvol >= 1.20) if is_long else (l_delta >= 0.45 and l_rvol >= 1.20)
+        bar_opp = (l_body <= -0.50) if is_long else (l_body >= 0.50)
 
         opp_rev = (
-            ((l_sc <= -20.0 and l_kv <= -0.04) or (vol_opp and l_kv <= -0.02))
+            ((l_sc <= -20.0 and l_kv <= -0.04) or (vol_opp and l_kv <= -0.02) or (bar_opp and (l_delta <= -0.20 or l_kv <= 0.0)))
             if is_long
-            else ((l_sc >= 20.0 and l_kv >= 0.04) or (vol_opp and l_kv >= 0.02))
+            else ((l_sc >= 20.0 and l_kv >= 0.04) or (vol_opp and l_kv >= 0.02) or (bar_opp and (l_delta >= 0.20 or l_kv >= 0.0)))
         )
         hard_rev = (
             ((l_sc <= -35.0 and l_kv <= -0.07) or (l_sc <= -25.0 and l_kv <= -0.05 and vol_opp))
@@ -1153,10 +1190,10 @@ class AutoScannerService:
             else ((l_sc >= 35.0 and l_kv >= 0.07) or (l_sc >= 25.0 and l_kv >= 0.05 and vol_opp))
         )
 
-        # Case 1: In Profit + Heavy-Math / Volume Order-Flow Reversal -> Close & Secure Profit NOW!
+        # Case 1: In Profit + Heavy-Math / Volume / Live Candle Reversal -> Close & Secure Profit NOW!
         if age_sec >= 60.0 and (cur_pnl >= 0.25 * tp1_dist or (trade.get("tp1_hit") and cur_pnl > 0.0)) and opp_rev:
             trade["reversal_reason"] = (
-                f"Score {l_sc:+.1f} | Kalman {l_kv:+.3f} ATR ({l_state}) | Flow {l_delta:+.2f} ({l_rvol:.2f}x)"
+                f"Score {l_sc:+.1f} | Kalman {l_kv:+.3f} ATR ({l_state}) | Bar {l_body:+.2f} ATR | Flow {l_delta:+.2f}"
             )
             if send_alerts:
                 msg = _format_trade_event_message("REVERSAL_PROFIT_CLOSE", trade, float(live_px))

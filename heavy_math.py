@@ -1036,3 +1036,224 @@ def compute_volume_snr_profile(
         "order_flow_state": flow_state,
     }
 
+
+def compute_kde_snr_zones(
+    opens: np.ndarray,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    volumes: np.ndarray,
+    market_unit: float,
+    volume_profile: dict[str, Any] | None = None,
+    price_dec: int = 2,
+    lookback: int = 180,
+) -> dict[str, Any]:
+    """Institutional Gaussian Kernel Density Estimation (KDE) SnR Zone Detector & Strength Scorer.
+
+    Replaces weak 1-touch minor fractals with mathematically clustered multi-touch SnR walls:
+    1. Extracts 3-bar & 5-bar swing pivots + high-rejection wick extremes weighted by exponential
+       recency decay, wick-rejection dominance, and volume/effort density.
+    2. Evaluates a continuous Gaussian KDE curve f(p) = sum_k w_k * exp(-0.5 * ((p - x_k) / h)^2)
+       using adaptive bandwidth h = 0.28 * market_unit (adapts live to market volatility, not rigid ATR).
+    3. Scores every detected zone (0-100) by:
+       - Independent touch count (>= 4 bars apart)
+       - Wick-rejection bounces
+       - S/R Polarity Flip (tested from both above & below)
+       - Volume Profile confluence (overlap with VPOC / VAH / VAL / HVN)
+    """
+    n = len(closes)
+    if n < 20 or market_unit <= 0:
+        return {
+            "available": False,
+            "bandwidth": 0.0,
+            "support_zones": [],
+            "resistance_zones": [],
+            "nearest_support_zone": None,
+            "nearest_resistance_zone": None,
+        }
+
+    w = min(lookback, n)
+    op = opens[-w:]
+    hi = highs[-w:]
+    lo = lows[-w:]
+    cl = closes[-w:]
+    vol = volumes[-w:] if len(volumes) >= w else np.zeros(w, dtype=np.float64)
+    last_close = float(cl[-1])
+
+    has_real_vol = bool(np.sum(vol > 0.0) >= max(5, int(w * 0.25)))
+    bar_rng = np.maximum(hi - lo, market_unit * 0.05)
+    body = np.abs(cl - op)
+    if has_real_vol:
+        vol_mean = max(float(np.mean(vol[vol > 0.0])), 1e-9)
+        effort_norm = np.clip(vol / vol_mean, 0.4, 3.0)
+    else:
+        effort_norm = np.clip(bar_rng / max(market_unit, 1e-9), 0.4, 3.0)
+
+    # 1. Collect weighted turning points (5-bar major pivots, 3-bar local pivots, strong wick rejections)
+    piv_prices: list[float] = []
+    piv_weights: list[float] = []
+    for i in range(2, w - 2):
+        age = (w - 1) - i
+        recency = math.exp(-age / 80.0)
+        upper_wick = hi[i] - max(op[i], cl[i])
+        lower_wick = min(op[i], cl[i]) - lo[i]
+        uw_ratio = upper_wick / bar_rng[i]
+        lw_ratio = lower_wick / bar_rng[i]
+
+        is_5h = hi[i] >= hi[i - 1] and hi[i] >= hi[i - 2] and hi[i] >= hi[i + 1] and hi[i] >= hi[i + 2]
+        is_3h = hi[i] > hi[i - 1] and hi[i] > hi[i + 1]
+        if is_5h or is_3h:
+            base_w = 1.75 if is_5h else 0.90
+            w_tot = base_w * recency * (1.0 + 0.75 * uw_ratio) * (0.65 + 0.35 * float(effort_norm[i]))
+            piv_prices.append(float(hi[i]))
+            piv_weights.append(w_tot)
+
+        is_5l = lo[i] <= lo[i - 1] and lo[i] <= lo[i - 2] and lo[i] <= lo[i + 1] and lo[i] <= lo[i + 2]
+        is_3l = lo[i] < lo[i - 1] and lo[i] < lo[i + 1]
+        if is_5l or is_3l:
+            base_w = 1.75 if is_5l else 0.90
+            w_tot = base_w * recency * (1.0 + 0.75 * lw_ratio) * (0.65 + 0.35 * float(effort_norm[i]))
+            piv_prices.append(float(lo[i]))
+            piv_weights.append(w_tot)
+
+    if len(piv_prices) < 3:
+        # Pure parabolic ramp without 3-bar retracements: seed KDE with recency-weighted bar lows/highs
+        step_k = max(1, w // 18)
+        for i in range(0, w, step_k):
+            rec = math.exp(-((w - 1) - i) / 80.0)
+            piv_prices.append(float(lo[i]))
+            piv_weights.append(0.8 * rec)
+            piv_prices.append(float(hi[i]))
+            piv_weights.append(0.8 * rec)
+
+    # 2. Vectorized Gaussian KDE on adaptive 120-point grid
+    p_min = float(np.min(lo))
+    p_max = float(np.max(hi))
+    span = p_max - p_min
+    if span <= 1e-9:
+        return {
+            "available": False,
+            "bandwidth": 0.0,
+            "support_zones": [],
+            "resistance_zones": [],
+            "nearest_support_zone": None,
+            "nearest_resistance_zone": None,
+        }
+
+    h = max(0.26 * market_unit, span / 95.0)
+    grid = np.linspace(p_min, p_max, 120)
+    xp = np.asarray(piv_prices, dtype=np.float64)[None, :]
+    wp = np.asarray(piv_weights, dtype=np.float64)[None, :]
+    diff = (grid[:, None] - xp) / h
+    density = np.sum(wp * np.exp(-0.5 * diff * diff), axis=1)
+
+    # Extract local density peaks
+    peak_candidates: list[tuple[float, float]] = []
+    mean_d = float(np.mean(density))
+    for k in range(1, len(grid) - 1):
+        if density[k] >= density[k - 1] and density[k] >= density[k + 1] and density[k] >= 0.85 * mean_d:
+            peak_candidates.append((float(grid[k]), float(density[k])))
+    peak_candidates.sort(key=lambda x: x[1], reverse=True)
+
+    # Deduplicate peaks closer than 0.65 * market_unit
+    selected_peaks: list[tuple[float, float]] = []
+    for px_c, dens in peak_candidates:
+        if all(abs(px_c - ex_p) >= 0.65 * market_unit for ex_p, _ in selected_peaks):
+            selected_peaks.append((px_c, dens))
+        if len(selected_peaks) >= 12:
+            break
+
+    # Volume profile confluence levels
+    vp = volume_profile if isinstance(volume_profile, dict) and volume_profile.get("available") else {}
+    vp_levels: list[float] = []
+    for k_vp in ("vpoc", "vah", "val"):
+        if vp.get(k_vp) is not None:
+            vp_levels.append(float(vp[k_vp]))
+    for hvn in (vp.get("hvn_support_walls") or []) + (vp.get("hvn_resistance_walls") or []):
+        vp_levels.append(float(hvn))
+
+    # 3. Score every KDE SnR zone objectively (touches, wick rejections, S/R polarity flip, Volume confluence)
+    half_band = 0.25 * market_unit
+    max_dens = max((d for _, d in selected_peaks), default=1.0)
+    support_zones: list[dict[str, Any]] = []
+    resistance_zones: list[dict[str, Any]] = []
+
+    for center, dens in selected_peaks:
+        z_lo = center - half_band
+        z_hi = center + half_band
+        touches = 0
+        rejections = 0
+        tested_from_above = False
+        tested_from_below = False
+        last_touch_i = -10
+
+        for i in range(w):
+            overlaps = (lo[i] <= z_hi) and (hi[i] >= z_lo)
+            if not overlaps:
+                continue
+            if (i - last_touch_i) >= 4:
+                touches += 1
+                last_touch_i = i
+            # Rejection & side classification
+            if cl[i] >= z_lo and lo[i] <= z_hi:
+                tested_from_above = True
+                lw = min(op[i], cl[i]) - lo[i]
+                if lw / bar_rng[i] >= 0.35:
+                    rejections += 1
+            if cl[i] <= z_hi and hi[i] >= z_lo:
+                tested_from_below = True
+                uw = hi[i] - max(op[i], cl[i])
+                if uw / bar_rng[i] >= 0.35:
+                    rejections += 1
+
+        is_sr_flip = tested_from_above and tested_from_below and touches >= 2
+        has_vol_conf = any(abs(center - v_lvl) <= 0.45 * market_unit for v_lvl in vp_levels)
+
+        # Objective Strength Score 0..100
+        score = (
+            min(35.0, (dens / max(max_dens, 1e-9)) * 35.0)
+            + min(30.0, touches * 8.5)
+            + min(15.0, rejections * 4.5)
+            + (12.0 if is_sr_flip else 0.0)
+            + (10.0 if has_vol_conf else 0.0)
+        )
+        score = min(100.0, round(score, 1))
+        grade = (
+            "FORTRESS_WALL"
+            if score >= 75.0
+            else ("STRONG_SNR" if score >= 55.0 else "MODERATE_SNR")
+        )
+        zone_obj = {
+            "price": _safe_round(center, price_dec),
+            "zone_low": _safe_round(z_lo, price_dec),
+            "zone_high": _safe_round(z_hi, price_dec),
+            "touches": touches,
+            "rejections": rejections,
+            "is_sr_flip": is_sr_flip,
+            "volume_confluence": has_vol_conf,
+            "strength_score": score,
+            "grade": grade,
+            "distance_unit": _safe_round(abs(last_close - center) / market_unit, 2),
+        }
+        if center < last_close:
+            support_zones.append(zone_obj)
+        elif center > last_close:
+            resistance_zones.append(zone_obj)
+
+    support_zones.sort(key=lambda z: float(z["price"]), reverse=True)
+    resistance_zones.sort(key=lambda z: float(z["price"]))
+
+    # Strongest nearby walls (prefer strength >= 50 if available, else nearest)
+    strong_sup = [z for z in support_zones if z["strength_score"] >= 50.0] or support_zones
+    strong_res = [z for z in resistance_zones if z["strength_score"] >= 50.0] or resistance_zones
+
+    return {
+        "available": True,
+        "bandwidth": _safe_round(h, price_dec + 1),
+        "support_zones": support_zones[:5],
+        "resistance_zones": resistance_zones[:5],
+        "nearest_support_zone": strong_sup[0] if strong_sup else None,
+        "nearest_resistance_zone": strong_res[0] if strong_res else None,
+    }
+
+
