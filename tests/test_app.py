@@ -2593,13 +2593,28 @@ def test_v63_true_wall_anti_float_and_climax_wick_guard() -> None:
                 "tp2_math": 1.07230,
                 "tp_max_math": 1.07160,
             },
-            "heavy_math": {"monte_carlo_first_passage": {"prob_hit_tp1_pct": 68.0, "prob_full_sl_pct": 32.0}},
+            "heavy_math": {
+                "monte_carlo_first_passage": {"prob_hit_tp1_pct": 68.0, "prob_full_sl_pct": 32.0},
+                "kde_snr_zones": {
+                    "available": True,
+                    "nearest_resistance_zone": {
+                        "price": 1.07351,
+                        "zone_low": 1.07342,
+                        "zone_high": 1.07360,
+                        "touches": 15,
+                        "strength_score": 92.0,
+                        "grade": "FORTRESS_WALL",
+                    },
+                },
+            },
             "candle_confirmation": {"evaluation_mode": "REALTIME_LIVE_5S"},
         },
         sizing=None,
         htf_summary={},
     )
     assert "Tembok SnR Entry" in msg
+    assert "Zona Sniper Wick" in msg
+    assert "1.07342" in msg and "1.0736" in msg
     assert "1.07347" in msg
     assert "Sentuh Tembok" in msg
 

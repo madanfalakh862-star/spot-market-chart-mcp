@@ -244,11 +244,26 @@ def format_telegram_signal_message(
     real_wall_src = sniper.get("real_wall_source") or sniper.get("anchor_source")
     real_wall_dist = sniper.get("dist_to_real_wall_atr")
     wall_touch_tag = " · Sentuh Tembok ✅" if sniper.get("wall_touched_recent") else ""
+    kde_snr_top = (quant_h1.get("heavy_math") or {}).get("kde_snr_zones") or {}
+    kde_entry_zone = (
+        kde_snr_top.get("nearest_support_zone")
+        if is_long
+        else kde_snr_top.get("nearest_resistance_zone")
+    ) if kde_snr_top.get("available") else None
 
     if is_now:
         lines.append(
             f"• Entry Sekarang: <code>{entry_active}</code> (Sync Tembok · {sniper.get('anchor_source')})"
         )
+        if isinstance(kde_entry_zone, dict) and kde_entry_zone.get("zone_low") is not None and kde_entry_zone.get("zone_high") is not None:
+            k_grade = str(kde_entry_zone.get("grade") or "KDE_SNR").replace("_", " ")
+            k_score = int(kde_entry_zone.get("strength_score") or 0)
+            k_touch = int(kde_entry_zone.get("touches") or 0)
+            lines.append(
+                f"• 🎯 <b>Zona Sniper Wick (KDE {k_grade} {k_score}/100 · {k_touch}× sentuh)</b>: "
+                f"<code>{kde_entry_zone.get('zone_low')} – {kde_entry_zone.get('zone_high')}</code> "
+                f"(pusat <code>{kde_entry_zone.get('price')}</code>)"
+            )
         if real_wall_px is not None:
             dist_txt = f" · Jarak {real_wall_dist}× ATR" if real_wall_dist is not None else ""
             lines.append(
@@ -261,6 +276,13 @@ def format_telegram_signal_message(
         lines.append(
             f"• Zona Limit: <code>{sniper.get('entry_zone_low')} – {sniper.get('entry_zone_high')}</code> ({sniper.get('anchor_source')})"
         )
+        if isinstance(kde_entry_zone, dict) and kde_entry_zone.get("zone_low") is not None and kde_entry_zone.get("zone_high") is not None:
+            k_grade = str(kde_entry_zone.get("grade") or "KDE_SNR").replace("_", " ")
+            k_score = int(kde_entry_zone.get("strength_score") or 0)
+            lines.append(
+                f"• 🎯 <b>Zona Sniper Wick (KDE {k_grade} {k_score}/100)</b>: "
+                f"<code>{kde_entry_zone.get('zone_low')} – {kde_entry_zone.get('zone_high')}</code>"
+            )
         if real_wall_px is not None:
             lines.append(f"• 🧱 Tembok SnR Entry: <code>{real_wall_px}</code> ({real_wall_src})")
         lines.append(f"• Titik Ideal Limit: <code>{sniper.get('preferred_limit_entry')}</code>")
@@ -1552,7 +1574,7 @@ class AutoScannerService:
             elif abs(trig_score) >= 85.0 and abs(htf1_score) >= 12.0 and (trig_score * htf1_score) < 0:
                 htf_status = f"WAIT_CLIMAX_COUNTER_{htf1_tf}"
                 blockers.append(f"Extreme {timeframe} climax ({trig_score:+.1f}) opposes {htf1_tf} ({htf1_score:+.1f}).")
-            elif (dir_sign * htf2_score) <= -22.0:
+            elif (dir_sign * htf2_score) <= -18.0:
                 htf_status = f"WAIT_COUNTER_TREND_TO_{htf2_tf}"
                 blockers.append(f"{timeframe} ({decision}) opposes strong {htf2_tf} ({htf2_score:+.1f}).")
             else:
