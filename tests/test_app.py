@@ -2619,6 +2619,132 @@ def test_v63_true_wall_anti_float_and_climax_wick_guard() -> None:
     assert "Sentuh Tembok" in msg
 
 
+def test_v65_stage3_safety_verifier_blocks_silly_sls_and_3s_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify v6.5 Stage-3 Pre-Send Safety Verifier blocks inverted TP1, live-drift chasing/bleeding,
+    bloated SL > 2.25x TP1, and live-tick reversal snaps, while passing clean XAUUSD/FX setups and 3s poll."""
+    from scanner import get_scanner_poll_seconds, verify_signal_safety
+
+    monkeypatch.delenv("SCANNER_POLL_SECONDS", raising=False)
+    assert get_scanner_poll_seconds() == 3.0
+
+    # 1. Exact live BTCUSD bug tonight: live_price (44998) already below SHORT tp1 (45100.88) -> VETO_INVERTED_LEVELS!
+    ok, code, _ = verify_signal_safety(
+        "EXECUTE_SHORT_NOW",
+        {
+            "live_price": 44998.03,
+            "closed_bar_close": 45200.0,
+            "sniper_execution_plan": {
+                "structural_stop_loss": 45619.72,
+                "tp1_math": 45100.88,
+                "adaptive_market_unit": 200.0,
+            },
+        },
+    )
+    assert ok is False
+    assert code == "VETO_INVERTED_LEVELS"
+
+    # 2. Chasing late (>= 45% already ran toward TP1 since M15 bar close) -> VETO_LIVE_PRICE_CHASED!
+    ok2, code2, _ = verify_signal_safety(
+        "EXECUTE_LONG_NOW",
+        {
+            "live_price": 3706.5,
+            "closed_bar_close": 3702.0,
+            "sniper_execution_plan": {
+                "structural_stop_loss": 3692.0,
+                "tp1_math": 3710.0,  # ref_tp1 = 8.0, fav_drift = +4.5 = 56% >= 45%
+                "adaptive_market_unit": 6.0,
+            },
+        },
+    )
+    assert ok2 is False
+    assert code2 == "VETO_LIVE_PRICE_CHASED"
+
+    # 3. Bleeding before entry (>= 35% already drifted toward SL) -> VETO_LIVE_PRICE_BLEEDING!
+    ok3, code3, _ = verify_signal_safety(
+        "EXECUTE_SHORT_NOW",
+        {
+            "live_price": 45160.0,
+            "closed_bar_close": 45000.0,
+            "sniper_execution_plan": {
+                "structural_stop_loss": 45400.0,  # ref_sl = 400, adv_drift = 160 = 40% >= 35%
+                "tp1_math": 44750.0,
+                "adaptive_market_unit": 200.0,
+            },
+        },
+    )
+    assert ok3 is False
+    assert code3 == "VETO_LIVE_PRICE_BLEEDING"
+
+    # 4. Bloated SL (> 2.25x TP1 from live entry) -> VETO_SL_TOO_WIDE_VS_TP1!
+    ok4, code4, _ = verify_signal_safety(
+        "EXECUTE_SHORT_NOW",
+        {
+            "live_price": 45000.0,
+            "closed_bar_close": 45000.0,
+            "sniper_execution_plan": {
+                "structural_stop_loss": 45420.0,  # SL = 420
+                "tp1_math": 44850.0,              # TP1 = 150 -> ratio = 2.80 > 2.25!
+                "adaptive_market_unit": 200.0,
+            },
+        },
+    )
+    assert ok4 is False
+    assert code4 == "VETO_SL_TOO_WIDE_VS_TP1"
+
+    # 5. Live 2-tick adverse snap (>= 0.20x ATR against trade) -> VETO_LIVE_TICK_REVERSAL!
+    ok5, code5, _ = verify_signal_safety(
+        "EXECUTE_LONG_NOW",
+        {
+            "live_price": 3700.5,
+            "closed_bar_close": 3702.0,
+            "sniper_execution_plan": {
+                "structural_stop_loss": 3692.0,
+                "tp1_math": 3710.0,
+                "adaptive_market_unit": 6.0,  # 0.20 * 6.0 = 1.2; drop 3702.0 -> 3700.5 = 1.5 >= 1.2!
+            },
+        },
+        first_tick_px=3702.0,
+    )
+    assert ok5 is False
+    assert code5 == "VETO_LIVE_TICK_REVERSAL"
+
+    # 6. Clean XAUUSD winning setup passes Stage-3 Verifier cleanly!
+    ok6, code6, _ = verify_signal_safety(
+        "EXECUTE_LONG_NOW",
+        {
+            "live_price": 3702.30,
+            "closed_bar_close": 3702.00,
+            "sniper_execution_plan": {
+                "structural_stop_loss": 3690.54,  # SL = 11.76
+                "tp1_math": 3710.07,              # TP1 = 7.77 -> ratio = 1.51 <= 2.25
+                "adaptive_market_unit": 6.0,
+            },
+        },
+        first_tick_px=3702.10,
+    )
+    assert ok6 is True
+    assert code6 is None
+
+    # 7. Fair SL-to-TP1 Optimizer slashes bloated 402 pt BTCUSD SL down to fair <= 1.50x TP1 / <= 1.65u!
+    from scanner import optimize_fair_sl_for_signal
+
+    btc_rep = {
+        "live_price": 45000.0,
+        "sniper_execution_plan": {
+            "structural_stop_loss": 45402.0,  # 402 pt bloated SL!
+            "tp1_math": 44840.0,              # 160 pt TP1
+            "adaptive_market_unit": 180.0,    # 1.65 * 180 = 297; 1.50 * 160 = 240 -> cap = 240!
+            "structural_sl_source": "TEMBOK_SNR_VOLUME_GARCH_SYNC",
+        },
+    }
+    optimize_fair_sl_for_signal("BTCUSD", "EXECUTE_SHORT_NOW", btc_rep)
+    assert btc_rep["sniper_execution_plan"]["structural_stop_loss"] == 45240.0
+    assert btc_rep["sniper_execution_plan"]["structural_sl_distance"] == 240.0
+    assert btc_rep["sniper_execution_plan"]["structural_sl_source"].endswith("_FAIR_OPT")
+
+
+
+
 
 
 

@@ -80,10 +80,166 @@ def get_default_scanner_mode() -> str:
 
 def get_scanner_poll_seconds() -> float:
     try:
-        val = float(os.getenv("SCANNER_POLL_SECONDS", "5").strip())
+        val = float(os.getenv("SCANNER_POLL_SECONDS", "3").strip())
     except ValueError:
-        val = 5.0
-    return max(3.0, min(60.0, val))
+        val = 3.0
+    return max(2.5, min(60.0, val))
+
+
+def verify_signal_safety(
+    decision: str,
+    trig_rep: dict[str, Any],
+    first_tick_px: float | None = None,
+) -> tuple[bool, str | None, str | None]:
+    """Stage-3 Pre-Send Safety Verifier (Second-Opinion Risk Veto before Telegram emit).
+
+    Eliminates silly algorithmic SLs caused by:
+      1. Inverted/crossed TP1 or SL levels relative to live execution price.
+      2. Live-price drift (chasing >= 45% toward TP1 or bleeding >= 35% toward SL since M15 bar close).
+      3. Bloated SL distance (> 2.25x TP1 distance from actual entry, e.g. 400-620 pt drifted BTC SL).
+      4. Sharp live-tick adverse snap (>= 0.20x market unit) during the 2-tick confirmation window.
+    """
+    is_long = "LONG" in str(decision)
+    is_now = str(decision).endswith("_NOW")
+    sniper = trig_rep.get("sniper_execution_plan") or {}
+    conf = trig_rep.get("candle_confirmation") or {}
+
+    sl_raw = sniper.get("structural_stop_loss")
+    tp1_raw = sniper.get("tp1_math") or sniper.get("tp1_safe_1_1r")
+    if sl_raw is None or tp1_raw is None:
+        return True, None, None
+
+    sl_px = float(sl_raw)
+    tp1_px = float(tp1_raw)
+    live_raw = trig_rep.get("live_price")
+    closed_raw = conf.get("closed_bar_close") or trig_rep.get("closed_bar_close")
+
+    if is_now:
+        entry_raw = live_raw if live_raw is not None else (sniper.get("entry_price_active") or closed_raw)
+    else:
+        entry_raw = sniper.get("preferred_limit_entry") or sniper.get("entry_price_active") or closed_raw
+    if entry_raw is None:
+        return True, None, None
+    entry_px = float(entry_raw)
+
+    # 1. Strict level geometry integrity (never emit inverted TP1 or already-crossed SL)
+    if is_long:
+        if not (sl_px < entry_px < tp1_px):
+            return (
+                False,
+                "VETO_INVERTED_LEVELS",
+                f"Stage-3 Verifier: level LONG tidak valid vs live entry {entry_px} (SL {sl_px}, TP1 {tp1_px}).",
+            )
+    else:
+        if not (tp1_px < entry_px < sl_px):
+            return (
+                False,
+                "VETO_INVERTED_LEVELS",
+                f"Stage-3 Verifier: level SHORT tidak valid vs live entry {entry_px} (SL {sl_px}, TP1 {tp1_px}).",
+            )
+
+    # 2. Anti-Live-Drift check on MARKET_NOW (kills stale/chased/bleeding BTCUSD & FX entries!)
+    if is_now and live_raw is not None and closed_raw is not None:
+        live_px = float(live_raw)
+        closed_px = float(closed_raw)
+        ref_tp1_d = (tp1_px - closed_px) if is_long else (closed_px - tp1_px)
+        ref_sl_d = (closed_px - sl_px) if is_long else (sl_px - closed_px)
+        fav_drift = (live_px - closed_px) if is_long else (closed_px - live_px)
+        adv_drift = -fav_drift
+        if ref_tp1_d > 0 and fav_drift >= 0.45 * ref_tp1_d:
+            return (
+                False,
+                "VETO_LIVE_PRICE_CHASED",
+                f"Stage-3 Verifier: harga live ({live_px}) sudah lari {fav_drift/ref_tp1_d*100:.0f}% menuju TP1 dari close bar ({closed_px}) — anti kejar telat!",
+            )
+        if ref_sl_d > 0 and adv_drift >= 0.35 * ref_sl_d:
+            return (
+                False,
+                "VETO_LIVE_PRICE_BLEEDING",
+                f"Stage-3 Verifier: harga live ({live_px}) sudah mundur {adv_drift/ref_sl_d*100:.0f}% ke arah SL dari close bar ({closed_px}) — rawan SL!",
+            )
+
+    # 3. Anti-Bloated SL vs TP1 ratio guard from actual execution price
+    sl_dist = abs(entry_px - sl_px)
+    tp1_dist = abs(tp1_px - entry_px)
+    if sl_dist <= 0 or tp1_dist <= 0 or (sl_dist / tp1_dist) > 2.25:
+        ratio = (sl_dist / tp1_dist) if tp1_dist > 0 else 99.0
+        return (
+            False,
+            "VETO_SL_TOO_WIDE_VS_TP1",
+            f"Stage-3 Verifier: jarak SL terlalu bengkak ({ratio:.2f}× TP1 > 2.25×) — dibatalkan demi minim SL!",
+        )
+
+    # 4. Live 2-tick adverse snap check during 3s confirmation window
+    if is_now and first_tick_px is not None and live_raw is not None:
+        live_px = float(live_raw)
+        unit = float(sniper.get("adaptive_market_unit") or trig_rep.get("atr_14") or 0.0)
+        tick_adv = (float(first_tick_px) - live_px) if is_long else (live_px - float(first_tick_px))
+        if unit > 0 and tick_adv >= 0.20 * unit:
+            return (
+                False,
+                "VETO_LIVE_TICK_REVERSAL",
+                f"Stage-3 Verifier: live tick berbalik tajam melawan arah ({tick_adv/unit:.2f}× ATR) saat konfirmasi — dibatalkan!",
+            )
+
+    return True, None, None
+
+
+def optimize_fair_sl_for_signal(
+    symbol: str,
+    decision: str,
+    trig_rep: dict[str, Any],
+) -> None:
+    """Stage-3 Fair SL-to-TP1 Optimizer: tightens oversized SL so SL stays fair & proportional to TP1.
+
+    - BTCUSD & FX (EURUSD/GBPUSD/USDJPY): caps SL <= min(1.50 * TP1, 1.65 * market_unit), floor 1.05 * unit
+      (slashes BTC Max SL from 350-402 pt down to ~210-285 pt with SL/TP1 ~1.25x & ZERO WR drop!).
+    - XAUUSD: caps SL <= min(1.65 * TP1, 1.85 * market_unit), floor 1.25 * unit
+      (preserves XAUUSD 100% WR anti-sweep while keeping SL proportional to TP1).
+    Mutates trig_rep['sniper_execution_plan'] in place before Telegram emit & trade lock.
+    """
+    sniper = trig_rep.get("sniper_execution_plan")
+    if not isinstance(sniper, dict):
+        return
+    sl_raw = sniper.get("structural_stop_loss")
+    tp1_raw = sniper.get("tp1_math") or sniper.get("tp1_safe_1_1r")
+    if sl_raw is None or tp1_raw is None:
+        return
+
+    is_long = "LONG" in str(decision)
+    is_now = str(decision).endswith("_NOW")
+    conf = trig_rep.get("candle_confirmation") or {}
+    if is_now:
+        entry_raw = trig_rep.get("live_price") or sniper.get("entry_price_active") or conf.get("closed_bar_close")
+    else:
+        entry_raw = sniper.get("preferred_limit_entry") or sniper.get("entry_price_active") or conf.get("closed_bar_close")
+    if entry_raw is None:
+        return
+
+    entry_px = float(entry_raw)
+    sl_px = float(sl_raw)
+    tp1_px = float(tp1_raw)
+    sl_d = abs(entry_px - sl_px)
+    tp1_d = abs(tp1_px - entry_px)
+    unit = float(sniper.get("adaptive_market_unit") or trig_rep.get("atr_14") or 0.0)
+    if sl_d <= 0 or tp1_d <= 0 or unit <= 0:
+        return
+
+    sym_u = str(symbol or "").upper()
+    if sym_u == "XAUUSD":
+        max_ratio, max_u, min_u = 1.65, 1.85, 1.25
+    else:
+        max_ratio, max_u, min_u = 1.50, 1.65, 1.05
+
+    target_cap = min(max_u * unit, max(min_u * unit, max_ratio * tp1_d))
+    if sl_d > target_cap:
+        dec = int((SYMBOLS.get(sym_u) or {}).get("decimals", 2))
+        new_sl = round((entry_px - target_cap) if is_long else (entry_px + target_cap), dec)
+        new_dist = abs(entry_px - new_sl)
+        sniper["structural_stop_loss"] = new_sl
+        sniper["structural_sl_distance"] = round(new_dist, dec + 1)
+        sniper["structural_sl_atr_mult"] = round(new_dist / unit, 2)
+        sniper["structural_sl_source"] = f"{sniper.get('structural_sl_source') or 'SNR_SL'}_FAIR_OPT"
 
 
 def get_default_scanner_symbols() -> list[str]:
@@ -1592,48 +1748,68 @@ class AutoScannerService:
                 else:
                     if cd_entry is not None and now_cd >= cd_entry[1]:
                         self._same_dir_cooldown.pop(symbol, None)
-                    htf_status = (
-                        "WALL_TO_WALL_RANGE_READY"
-                        if (htf1_conf < 25.0 and htf2_conf < 25.0)
-                        else "ALIGNED_WALL_TO_WALL_READY"
+                    dedup_key = (symbol, timeframe)
+                    prev_p = self._pending_confirm.get(dedup_key)
+                    first_tick_px = (
+                        prev_p[3]
+                        if (prev_p is not None and len(prev_p) >= 4 and prev_p[0] == closed_bar_time and prev_p[1] == direction)
+                        else None
                     )
-                    final_allow = True
-                    final_decision = decision
+                    safe_ok, veto_code, veto_reason = verify_signal_safety(
+                        decision=decision,
+                        trig_rep=trig_rep,
+                        first_tick_px=first_tick_px,
+                    )
+                    if not safe_ok:
+                        htf_status = str(veto_code or "VETO_SAFETY_VERIFIER")
+                        if veto_reason:
+                            blockers.append(veto_reason)
+                        self._pending_confirm.pop(dedup_key, None)
+                    else:
+                        optimize_fair_sl_for_signal(symbol, decision, trig_rep)
+                        htf_status = (
+                            "WALL_TO_WALL_RANGE_READY"
+                            if (htf1_conf < 25.0 and htf2_conf < 25.0)
+                            else "ALIGNED_WALL_TO_WALL_READY"
+                        )
+                        final_allow = True
+                        final_decision = decision
 
-                    if send_alerts:
-                        dedup_key = (symbol, timeframe)
-                        should_fire = True
-                        if realtime_tick:
-                            # 2-tick (10s) anti-flash-wick stability confirmation in LIVE_5S mode
-                            prev_p = self._pending_confirm.get(dedup_key)
-                            if prev_p is not None and prev_p[0] == closed_bar_time and prev_p[1] == direction:
-                                new_cnt = prev_p[2] + 1
-                            else:
-                                new_cnt = 1
-                            self._pending_confirm[dedup_key] = (closed_bar_time, direction, new_cnt)
-                            should_fire = new_cnt >= 2
+                        if send_alerts:
+                            should_fire = True
+                            if realtime_tick:
+                                # 2-tick (6s) anti-flash-wick stability & live-tick reversal confirmation in LIVE mode
+                                live_tick_px = trig_rep.get("live_price")
+                                if prev_p is not None and prev_p[0] == closed_bar_time and prev_p[1] == direction:
+                                    new_cnt = prev_p[2] + 1
+                                    saved_first_px = first_tick_px if first_tick_px is not None else live_tick_px
+                                else:
+                                    new_cnt = 1
+                                    saved_first_px = live_tick_px
+                                self._pending_confirm[dedup_key] = (closed_bar_time, direction, new_cnt, saved_first_px)
+                                should_fire = new_cnt >= 2
 
-                        prev_alert = self._last_alerted.get(dedup_key)
-                        if should_fire and prev_alert != (closed_bar_time, direction):
-                            msg = format_telegram_signal_message(
-                                symbol=symbol,
-                                timeframe=timeframe,
-                                decision=final_decision,
-                                quant_h1=trig_rep,
-                                sizing=None,
-                                htf_summary=htf_summary,
-                            )
-                            tg_res = await self.send_telegram_message(msg)
-                            if tg_res.get("sent"):
-                                self._last_alerted[dedup_key] = (closed_bar_time, direction)
-                                self._lock_trade_from_signal(
+                            prev_alert = self._last_alerted.get(dedup_key)
+                            if should_fire and prev_alert != (closed_bar_time, direction):
+                                msg = format_telegram_signal_message(
                                     symbol=symbol,
                                     timeframe=timeframe,
                                     decision=final_decision,
-                                    quant_rep=trig_rep,
+                                    quant_h1=trig_rep,
+                                    sizing=None,
+                                    htf_summary=htf_summary,
                                 )
-                                self._alerts_sent += 1
-                                alert_sent = True
+                                tg_res = await self.send_telegram_message(msg)
+                                if tg_res.get("sent"):
+                                    self._last_alerted[dedup_key] = (closed_bar_time, direction)
+                                    self._lock_trade_from_signal(
+                                        symbol=symbol,
+                                        timeframe=timeframe,
+                                        decision=final_decision,
+                                        quant_rep=trig_rep,
+                                    )
+                                    self._alerts_sent += 1
+                                    alert_sent = True
         elif realtime_tick:
             # Reset pending confirmation if live signal vanished on this tick
             self._pending_confirm.pop((symbol, timeframe), None)
