@@ -1506,8 +1506,10 @@ class AutoScannerService:
 
         use_rt = realtime_tick and hasattr(self._service, "get_realtime_quant_snapshot")
         if use_rt:
+            # Hybrid LIVE_5S: evaluate new entries strictly on CLOSED candles (zero 51s forming-wick fakeouts!)
+            # while still checking the live forming bar via Anti-Trainwreck Guard & tracking TP/SL every 5s real-time!
             trig_rep = await self._service.get_realtime_quant_snapshot(
-                symbol=symbol, timeframe=timeframe, count=250, include_live_bar=True
+                symbol=symbol, timeframe=timeframe, count=250, include_live_bar=False
             )
         else:
             trig_rep = await self._service.get_quant_analysis(
