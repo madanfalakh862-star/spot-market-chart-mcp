@@ -461,10 +461,10 @@ def compute_math_tp_targets(
         fav_steps = np.where(before_sl, np.maximum(entry_price - path_lows, 0.0), 0.0)
     fav_before_sl = np.max(fav_steps, axis=1)
 
-    # First-passage MFE quantiles across ALL paths before SL (v5.0 Reachable Wall-to-Wall):
+    # First-passage MFE quantiles across ALL paths before SL (v6.2 High-WR Wall-to-Wall):
     # Q36 => ~64% of paths reach before SL (TP1 Valid Utama — primary high-probability wall)
     # Q50 => ~50% median MFE before SL (TP2 Realistic Runner)
-    # Q66 => ~34% realistic upper runner envelope (TP Max — reachable, no Q80 dreamland trap)
+    # Q66 => ~34% realistic upper runner envelope (TP Max — reachable, no D1 dreamland trap)
     mc_tp1_dist = float(np.quantile(fav_before_sl, 0.36))
     mc_tp2_dist = float(np.quantile(fav_before_sl, 0.50))
     mc_tpmax_dist = float(np.quantile(fav_before_sl, 0.66))
@@ -479,13 +479,16 @@ def compute_math_tp_targets(
     base_tp2 = 0.68 * mc_tp2_dist + 0.32 * garch_10b if mc_tp2_dist > 0 else garch_10b
     base_tpmax = 0.68 * mc_tpmax_dist + 0.32 * garch_16b if mc_tpmax_dist > 0 else garch_16b
 
-    # Collect ALL structural opposing walls ("tembok pasar"): S/R, swings, FVG, Volume Profile (VPOC/VAH/VAL/HVN), and 20/50/100-bar walls
+    # Collect ALL structural opposing walls ("tembok pasar"): KDE, S/R, swings, FVG, Volume Profile (VPOC/VAH/VAL/HVN), and 20/50/100-bar walls
     vp = volume_profile if isinstance(volume_profile, dict) else {}
     opposing_levels: list[float] = []
     if is_long:
         nr = market_structure.get("nearest_resistance")
         if nr is not None and float(nr) > entry_price:
             opposing_levels.append(float(nr))
+        for z in market_structure.get("kde_resistance_zones") or []:
+            if float(z["price"]) > entry_price:
+                opposing_levels.append(float(z["price"]))
         for w in market_structure.get("resistance_walls") or []:
             if float(w) > entry_price:
                 opposing_levels.append(float(w))
@@ -513,6 +516,9 @@ def compute_math_tp_targets(
         ns = market_structure.get("nearest_support")
         if ns is not None and float(ns) < entry_price:
             opposing_levels.append(float(ns))
+        for z in market_structure.get("kde_support_zones") or []:
+            if float(z["price"]) < entry_price:
+                opposing_levels.append(float(z["price"]))
         for w in market_structure.get("support_walls") or []:
             if float(w) < entry_price:
                 opposing_levels.append(float(w))
@@ -567,7 +573,7 @@ def compute_math_tp_targets(
 
     # --- TP2 (Tembok Lanjutan / Runner Realistis — ZERO sl_dist/RR!) ---
     tp2_floor = tp1_dist + 0.45 * atr_safe
-    tp2_ceil = 4.20 * atr_safe
+    tp2_ceil = 3.60 * atr_safe
     tp2_dist = max(tp2_floor, min(tp2_ceil, base_tp2))
     tp2_source = "MC_GARCH_RHYTHM_CORE"
 
@@ -583,7 +589,7 @@ def compute_math_tp_targets(
 
     # --- TP Max (Tembok Akhir Realistis — ZERO sl_dist/RR!) ---
     tpmax_floor = tp2_dist + 0.55 * atr_safe
-    tpmax_ceil = 6.50 * atr_safe
+    tpmax_ceil = 4.80 * atr_safe
     tpmax_dist = max(tpmax_floor, min(tpmax_ceil, base_tpmax))
     tpmax_source = "MC_P66_GARCH_VOL_CONE"
 

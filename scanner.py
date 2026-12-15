@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 import json
+import math
 import os
 from pathlib import Path
 import time
@@ -150,6 +151,8 @@ def _fmt_math_source(src: str | None) -> str:
         "TEMBOK_UTAMA_SWING_SR": "Tembok Utama (Swing/S-R)",
         "MC_GARCH_RHYTHM_CORE": "Ritme Inti MC + GARCH",
         "TEMBOK_AKHIR_OUTER_WALL": "Tembok Akhir (Outer Wall)",
+        "MC_P65_GARCH_VOL_CONE": "MC P65 + GARCH Cone",
+        "MC_P66_GARCH_VOL_CONE": "MC P66 + GARCH Cone",
         "MC_P80_GARCH_VOL_CONE": "MC P80 + GARCH Cone",
         "MC_P62_GARCH_CONE": "MC P62 + GARCH",
         "MC_P62_OU_EQUILIBRIUM": "MC P62 + OU Eq",
@@ -255,9 +258,9 @@ def format_telegram_signal_message(
             f"• Area SL Anti-Sweep: <code>{sl_val}</code> (Jarak {sl_pts} · {sniper.get('structural_sl_atr_mult')}× ATR)",
             "",
             "<b>🚀 Target TP Valid — Murni Matematika Berat (Non-RR)</b>",
-            f"• <b>TP1 Safe (TP Valid Utama)</b>: <code>{tp1_val}</code> (+{tp1_pts} · Peluang <b>{p_tp1}%</b> · {tp1_src})",
-            f"• 🛡️ Profit Shield BE+ (saat 65% ke TP1): <code>{sniper.get('break_even_stop_after_tp1')}</code>",
-            f"• <b>TP2 Core (Runner)</b>: <code>{tp2_val}</code> (+{tp2_pts} · Peluang <b>{p_tp2}%</b> · {tp2_src})",
+            f"• <b>TP1 Safe (TP Valid Utama · Kunci 90%)</b>: <code>{tp1_val}</code> (+{tp1_pts} · Peluang <b>{p_tp1}%</b> · {tp1_src})",
+            f"• 🛡️ Profit Shield (+42% saat 65% ke TP1): <code>{sniper.get('break_even_stop_after_tp1')}</code>",
+            f"• <b>TP2 Core (Runner · Kunci 92%)</b>: <code>{tp2_val}</code> (+{tp2_pts} · Peluang <b>{p_tp2}%</b> · {tp2_src})",
             f"• <b>TP Max Realistis</b>: <code>{tpmax_val}</code> (+{tpmax_pts} · Peluang <b>{p_tpmax}%</b> · {tpmax_src})",
         ]
     )
@@ -309,7 +312,7 @@ def format_telegram_signal_message(
     lines.extend(
         [
             "",
-            "🔒 <i>Sinyal otomatis DIKUNCI (anti-spam) + Proteksi Aktif: Profit Shield BE+ di 65% TP1, Profit Lock 65% pasca TP1, &amp; Auto-Alert CLOSE jika Heavy-Math deteksi balik arah!</i>",
+            "🔒 <i>Sinyal otomatis DIKUNCI (anti-spam) + Proteksi v6.2: Profit Shield 42% di 65% TP1, High-Retention Lock 90% pasca TP1 (92% pasca TP2), Auto-Alert CLOSE jika Heavy-Math deteksi balik arah, Early-Cut sebelum SL, &amp; Anti-Revenge Cooldown (15m/30m)!</i>",
             "⚠️ <i>Cek berita High-Impact (FOMC/CPI/NFP) 2 jam ke depan sebelum eksekusi.</i>",
         ]
     )
@@ -332,7 +335,7 @@ def _format_trade_event_message(
     trade: dict[str, Any],
     px: float,
 ) -> str:
-    """Format instant Telegram lifecycle alerts for LIMIT FILL, PROFIT SHIELD, TP1/TP2/TP MAX, PROFIT LOCK, REVERSAL CLOSE, EARLY CUT, BE+, SL, or CANCEL."""
+    """Format instant Telegram lifecycle alerts for LIMIT FILL, PROFIT SHIELD, TP1/TP2/TP MAX, 90% PROFIT LOCK, REVERSAL CLOSE, EARLY CUT, SL, or CANCEL."""
     sym = str(trade["symbol"])
     tf = str(trade["timeframe"])
     direction = str(trade["direction"])
@@ -351,9 +354,8 @@ def _format_trade_event_message(
             f"⚡ <b>LIMIT TERJEMPUT (POSISI AKTIF) — {sym} ({tf})</b>\n"
             f"Arah: <b>{dir_txt}</b> | Harga Jemput: <code>{px:.{dec}f}</code>\n"
             f"• SL Anti-Sweep : <code>{trade['current_sl']:.{dec}f}</code>\n"
-            f"• TP1 Valid     : <code>{trade['tp1']:.{dec}f}</code> (🛡️ Shield BE+ di 65% TP1)\n"
-            f"• TP2 Runner    : <code>{trade['tp2']:.{dec}f}</code>\n"
-            f"• TP Max        : <code>{trade['tp_max']:.{dec}f}</code>\n"
+            f"• TP1 Valid     : <code>{trade['tp1']:.{dec}f}</code> (🛡️ Shield +42% di 65% TP1 · Kunci 90% di TP1)\n"
+            f"• TP2 / TP Max  : <code>{trade['tp2']:.{dec}f}</code> / <code>{trade['tp_max']:.{dec}f}</code>\n"
             f"Waktu: <code>{now_wib}</code>"
         )
 
@@ -361,7 +363,7 @@ def _format_trade_event_message(
         return (
             f"🛡️ <b>PROFIT SHIELD AKTIF (65% MENUJU TP1) — {sym} ({tf})</b>\n"
             f"Arah: <b>{dir_txt}</b> | Entry: <code>{entry:.{dec}f}</code> → Live: <code>{px:.{dec}f}</code> (<b>{sign_pts}</b>)\n"
-            f"🔒 <b>Segera geser SL ke BE+:</b> <code>{trade['be_stop']:.{dec}f}</code> (profit besar tidak boleh berubah jadi SL!)\n"
+            f"🔒 <b>Segera geser SL ke Profit Shield (+42%):</b> <code>{trade['current_sl']:.{dec}f}</code> (profit besar tidak boleh berubah jadi SL!)\n"
             f"• Menuju TP1 Valid: <code>{trade['tp1']:.{dec}f}</code>\n"
             f"Durasi: <code>{dur}</code> · <code>{now_wib}</code>"
         )
@@ -371,8 +373,8 @@ def _format_trade_event_message(
         return (
             f"✅ <b>TP1 SAFE KENA (TP VALID UTAMA)! — {sym} ({tf})</b>\n"
             f"Arah: <b>{dir_txt}</b> | Entry: <code>{entry:.{dec}f}</code> → Hit: <code>{px:.{dec}f}</code> (<b>{sign_pts}</b>)\n"
-            f"💰 <b>Amankan Profit Utama sekarang atau geser SL ke Profit Lock (+65% TP1):</b> <code>{lock_sl:.{dec}f}</code>\n"
-            f"• Runner jika tembus: TP2 <code>{trade['tp2']:.{dec}f}</code> | TP Max <code>{trade['tp_max']:.{dec}f}</code>\n"
+            f"💰 <b>Amankan Profit Utama atau geser SL ke Profit Lock 90%:</b> <code>{lock_sl:.{dec}f}</code> (hampir penuh tanpa rugi pullback!)\n"
+            f"• Runner jika lanjut: TP2 <code>{trade['tp2']:.{dec}f}</code> | TP Max <code>{trade['tp_max']:.{dec}f}</code>\n"
             f"Durasi: <code>{dur}</code> · <code>{now_wib}</code>"
         )
 
@@ -381,7 +383,7 @@ def _format_trade_event_message(
         return (
             f"🎯 <b>TP2 CORE KENA! — {sym} ({tf})</b>\n"
             f"Arah: <b>{dir_txt}</b> | Entry: <code>{entry:.{dec}f}</code> → Hit: <code>{px:.{dec}f}</code> (<b>{sign_pts}</b>)\n"
-            f"💰 <b>SL Profit Lock naik ke:</b> <code>{lock_sl:.{dec}f}</code>\n"
+            f"💰 <b>SL Profit Lock naik ke 92% (min TP1):</b> <code>{lock_sl:.{dec}f}</code>\n"
             f"• Target Akhir TP Max: <code>{trade['tp_max']:.{dec}f}</code>\n"
             f"Durasi: <code>{dur}</code> · <code>{now_wib}</code>"
         )
@@ -578,6 +580,7 @@ class AutoScannerService:
         self._pending_confirm: dict[tuple[str, str], tuple[int, str, int]] = {}
         self._active_trades: dict[str, dict[str, Any]] = {}
         self._trade_history: list[dict[str, Any]] = []
+        self._same_dir_cooldown: dict[str, tuple[str, float]] = {}
 
     def _get_http(self) -> httpx.AsyncClient:
         if self._external_http is not None:
@@ -631,13 +634,16 @@ class AutoScannerService:
             return
         try:
             payload = {
-                "version": 1,
+                "version": 2,
                 "saved_at": time.time(),
                 "active_trades": self._active_trades,
                 "trade_history": self._trade_history[:20],
                 "last_alerted": [
                     [k[0], k[1], v[0], v[1]] for k, v in self._last_alerted.items()
                 ],
+                "same_dir_cooldown": {
+                    sym: [d, ts] for sym, (d, ts) in self._same_dir_cooldown.items()
+                },
             }
             self._state_file.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._state_file.with_suffix(".tmp")
@@ -655,6 +661,9 @@ class AutoScannerService:
             self._trade_history = list(data.get("trade_history") or [])[:20]
             for row in data.get("last_alerted") or []:
                 self._last_alerted[(str(row[0]), str(row[1]))] = (int(row[2]), str(row[3]))
+            for sym, pair in (data.get("same_dir_cooldown") or {}).items():
+                if isinstance(pair, list) and len(pair) == 2:
+                    self._same_dir_cooldown[str(sym)] = (str(pair[0]), float(pair[1]))
         except Exception as exc:  # pragma: no cover
             self._last_error = f"State load failed: {exc.__class__.__name__}: {exc}"
 
@@ -935,18 +944,27 @@ class AutoScannerService:
         entry = float(trade["entry_price"])
         is_long = trade["direction"] == "LONG"
         diff = (exit_price - entry) if is_long else (entry - exit_price)
+        closed_at = time.time()
         record = {
             **trade,
             "status": "CLOSED",
             "outcome": outcome,
             "exit_price": round(float(exit_price), dec),
             "points_result": round(diff, dec),
-            "closed_at": time.time(),
+            "closed_at": closed_at,
         }
         self._trade_history.insert(0, record)
         if len(self._trade_history) > 20:
             self._trade_history = self._trade_history[:20]
         self._pending_confirm.pop((symbol, str(trade["timeframe"])), None)
+        # v6.2 Smart Anti-Revenge Cooldown:
+        # - After SL_HIT / EARLY_CUT_REVERSAL: block same-direction re-entry for 2 full bars (30m M15 / 2h H1)
+        # - After winning close: block same-direction re-entry for 1 full bar (15m M15 / 1h H1) to kill 1-minute intra-bar re-entries without blocking trend continuations!
+        # - Opposite-direction signals remain immediately allowed; CANCEL_* / MANUAL_CANCEL never trigger cooldown.
+        if not str(outcome).startswith("CANCEL") and outcome != "MANUAL_CANCEL":
+            tf_sec = float(TIMEFRAMES.get(str(trade["timeframe"]), {"seconds": 900})["seconds"])
+            cd_bars = 2.0 if outcome in {"SL_HIT", "EARLY_CUT_REVERSAL"} else 1.0
+            self._same_dir_cooldown[symbol] = (str(trade["direction"]), closed_at + cd_bars * tf_sec)
         return record
 
     async def _deliver_lifecycle_alert(self, msg: str, ev_type: str) -> bool:
@@ -974,11 +992,12 @@ class AutoScannerService:
     ) -> dict[str, Any]:
         """Evaluate 1 locked trade against a live tick (and optional candle wick range).
 
-        v5.0 Protection Stack (conservative MT5 bid/ask semantics):
-        - Pre-TP1 Profit Shield: at >= 65% of TP1 distance, moves SL to BE+ so big profit never turns into SL.
-        - Post-TP1 Dynamic Profit Lock: once TP1 hits, locks >= 65% of peak MFE (minimum 65% of TP1 gain)
-          and trails upward monotonically so stalled TP1 trades exit with REAL profit instead of $0 BE!
-        - Post-TP2 Lock: locks at least 100% of TP1 gain while running to TP Max.
+        v6.2 High-Retention Protection Stack (conservative MT5 bid/ask semantics):
+        - Pre-TP1 Profit Shield: at >= 65% of TP1 distance, locks >= 42% of peak MFE (at least BE+)
+          so near-misses never turn into full SLs while banking stronger profit than v5.4's 35%.
+        - Post-TP1 High-Retention 90% Profit Lock: once TP1 hits, immediately locks >= 90% of TP1 / peak MFE
+          (banks 90%+ of full TP1 on stalls while still capturing big runners toward TP2 & TP Max!).
+        - Post-TP2 Lock: locks max(100% TP1, 92% of peak MFE) while running to TP Max.
         """
         trade = self._active_trades.get(symbol)
         if trade is None:
@@ -1056,9 +1075,11 @@ class AutoScannerService:
         peak_fav = max(0.0, (new_peak - entry) if is_long else (entry - new_peak))
 
         def _compute_profit_lock_level() -> float:
-            lock_gain = max(0.65 * tp1_dist, 0.65 * peak_fav)
+            # v6.2 High-Retention Profit Lock: 90% post-TP1 (banks >=90% TP1 on stalls, keeps big runners alive!) -> 92% post-TP2 (min 100% TP1)
             if trade.get("tp2_hit"):
-                lock_gain = max(lock_gain, tp1_dist)
+                lock_gain = max(tp1_dist, 0.92 * peak_fav)
+            else:
+                lock_gain = max(0.90 * tp1_dist, 0.90 * peak_fav)
             raw_lvl = (entry + lock_gain) if is_long else (entry - lock_gain)
             existing = trade.get("profit_lock_sl")
             if existing is not None:
@@ -1068,7 +1089,7 @@ class AutoScannerService:
 
         def _compute_shield_lock_level() -> float:
             be_lvl = float(trade["be_stop"])
-            shield_gain = 0.35 * peak_fav
+            shield_gain = 0.42 * peak_fav
             raw_lvl = (entry + shield_gain) if is_long else (entry - shield_gain)
             # Always at least as protective as be_stop, and monotonically improving
             raw_lvl = max(raw_lvl, be_lvl) if is_long else min(raw_lvl, be_lvl)
@@ -1077,7 +1098,7 @@ class AutoScannerService:
                 raw_lvl = max(raw_lvl, cur) if is_long else min(raw_lvl, cur)
             return round(raw_lvl, dec)
 
-        # 1. Adverse stop check FIRST (conservative MT5 semantics: SL / Profit Shield Lock / Profit Lock Trail)
+        # 1. Adverse stop check FIRST (conservative MT5 semantics: SL / Profit Shield Lock / 90% Profit Lock)
         if trade["tp1_hit"]:
             lock_lvl = trade.get("profit_lock_sl")
             if lock_lvl is not None:
@@ -1097,7 +1118,7 @@ class AutoScannerService:
             if _crossed_adverse(float(trade["initial_sl"])):
                 return await _close("SL_HIT", float(trade["initial_sl"]))
 
-        # 2. Favorable milestones: TP Max -> TP1 (+Profit Lock) -> Profit Shield (65% TP1, +35% peak lock) -> TP2
+        # 2. Favorable milestones: TP Max -> TP1 (+90% High-Retention Lock) -> Profit Shield (65% TP1 -> +42% peak) -> TP2 (+92% lock)
         if _crossed_favorable(tp_max):
             trade["tp1_hit"] = True
             trade["tp2_hit"] = True
@@ -1117,7 +1138,6 @@ class AutoScannerService:
             trade["be_stop"] = shield_lvl
             await _emit("PROFIT_SHIELD_ON", favorable)
         elif trade["tp1_hit"]:
-            # Continuously trail profit lock upward as price moves higher toward TP2/TP Max
             lock_lvl = _compute_profit_lock_level()
             trade["profit_lock_sl"] = lock_lvl
             trade["current_sl"] = lock_lvl
@@ -1143,10 +1163,10 @@ class AutoScannerService:
         send_alerts: bool = True,
         now_ts: float | None = None,
     ) -> dict[str, Any]:
-        """Run Heavy-Math Live Reversal & Early-Cut Guard on an ACTIVE locked trade (0 extra TD credits).
+        """Run Heavy-Math Predictive Reversal & Early-Cut Guard on an ACTIVE locked trade (0 extra TD credits).
 
-        - If in profit (>= 25% TP1 gain or post-TP1) AND Kalman + 60-formula composite / Volume / Live Candle flip against trade
-          -> sends REVERSAL_PROFIT_CLOSE ("BALIK ARAH — CLOSE & AMANKAN PROFIT SEKARANG!") and unlocks.
+        - If in profit (>= 25% of TP1) AND Kalman + 60-formula composite / Volume / Live Candle flip against trade
+          -> directly exits at live price near peak via REVERSAL_PROFIT_CLOSE (WITHOUT giving back profit!).
         - If in drawdown (-35% to -92% of SL distance) after >= 1 bar AND hard structural reversal hits
           -> sends EARLY_CUT_REVERSAL ("BAHAYA BALIK ARAH — CUT LOSS LEBIH AWAL SEBELUM SL!") and unlocks.
         """
@@ -1190,8 +1210,8 @@ class AutoScannerService:
             else ((l_sc >= 35.0 and l_kv >= 0.07) or (l_sc >= 25.0 and l_kv >= 0.05 and vol_opp))
         )
 
-        # Case 1: In Profit + Heavy-Math / Volume / Live Candle Reversal -> Close & Secure Profit NOW!
-        if age_sec >= 60.0 and (cur_pnl >= 0.25 * tp1_dist or (trade.get("tp1_hit") and cur_pnl > 0.0)) and opp_rev:
+        # Case 1: Predictive Live Reversal Exit in Profit (>= 25% TP1) -> Close directly at live price near peak!
+        if age_sec >= 60.0 and cur_pnl >= 0.25 * tp1_dist and opp_rev:
             trade["reversal_reason"] = (
                 f"Score {l_sc:+.1f} | Kalman {l_kv:+.3f} ATR ({l_state}) | Bar {l_body:+.2f} ATR | Flow {l_delta:+.2f}"
             )
@@ -1510,62 +1530,74 @@ class AutoScannerService:
                 f"{htf2_tf.lower()}_conf": htf2_conf,
             }
 
+            dir_sign = 1.0 if "LONG" in decision else -1.0
             if "NO_TRADE_VOLATILITY_SHOCK" in (htf1_gate, htf2_gate):
                 htf_status = "NO_TRADE_HTF_VOLATILITY_SHOCK"
                 blockers.append(f"{htf1_tf}/{htf2_tf} volatility shock active.")
-            elif abs(htf1_score) >= 22.0 and abs(trig_score) >= 15.0 and (trig_score * htf1_score) < 0:
+            elif (dir_sign * htf1_score) <= -18.0:
                 htf_status = f"WAIT_COUNTER_TREND_TO_{htf1_tf}"
-                blockers.append(f"{timeframe} ({trig_score:+.1f}) opposes strong {htf1_tf} ({htf1_score:+.1f}).")
+                blockers.append(f"{timeframe} ({decision}) opposes strong {htf1_tf} ({htf1_score:+.1f}).")
             elif abs(trig_score) >= 85.0 and abs(htf1_score) >= 12.0 and (trig_score * htf1_score) < 0:
                 htf_status = f"WAIT_CLIMAX_COUNTER_{htf1_tf}"
                 blockers.append(f"Extreme {timeframe} climax ({trig_score:+.1f}) opposes {htf1_tf} ({htf1_score:+.1f}).")
-            elif abs(htf2_score) >= 25.0 and abs(trig_score) >= 15.0 and (trig_score * htf2_score) < 0:
+            elif (dir_sign * htf2_score) <= -22.0:
                 htf_status = f"WAIT_COUNTER_TREND_TO_{htf2_tf}"
-                blockers.append(f"{timeframe} ({trig_score:+.1f}) opposes strong {htf2_tf} ({htf2_score:+.1f}).")
+                blockers.append(f"{timeframe} ({decision}) opposes strong {htf2_tf} ({htf2_score:+.1f}).")
             else:
-                htf_status = (
-                    "WALL_TO_WALL_RANGE_READY"
-                    if (htf1_conf < 25.0 and htf2_conf < 25.0)
-                    else "ALIGNED_WALL_TO_WALL_READY"
-                )
-                final_allow = True
-                final_decision = decision
+                direction = "LONG" if "LONG" in decision else "SHORT"
+                cd_entry = self._same_dir_cooldown.get(symbol)
+                now_cd = time.time()
+                if cd_entry is not None and cd_entry[0] == direction and now_cd < cd_entry[1]:
+                    rem_min = max(1, int(math.ceil((cd_entry[1] - now_cd) / 60.0)))
+                    htf_status = "COOLDOWN_SAME_DIRECTION"
+                    blockers.append(
+                        f"Anti-Revenge Cooldown: tunggu {rem_min}m sebelum re-entry {direction} lagi (arah berlawanan tetap boleh masuk)."
+                    )
+                else:
+                    if cd_entry is not None and now_cd >= cd_entry[1]:
+                        self._same_dir_cooldown.pop(symbol, None)
+                    htf_status = (
+                        "WALL_TO_WALL_RANGE_READY"
+                        if (htf1_conf < 25.0 and htf2_conf < 25.0)
+                        else "ALIGNED_WALL_TO_WALL_READY"
+                    )
+                    final_allow = True
+                    final_decision = decision
 
-                if send_alerts:
-                    dedup_key = (symbol, timeframe)
-                    direction = "LONG" if "LONG" in final_decision else "SHORT"
-                    should_fire = True
-                    if realtime_tick:
-                        # 2-tick (10s) anti-flash-wick stability confirmation in LIVE_5S mode
-                        prev_p = self._pending_confirm.get(dedup_key)
-                        if prev_p is not None and prev_p[0] == closed_bar_time and prev_p[1] == direction:
-                            new_cnt = prev_p[2] + 1
-                        else:
-                            new_cnt = 1
-                        self._pending_confirm[dedup_key] = (closed_bar_time, direction, new_cnt)
-                        should_fire = new_cnt >= 2
+                    if send_alerts:
+                        dedup_key = (symbol, timeframe)
+                        should_fire = True
+                        if realtime_tick:
+                            # 2-tick (10s) anti-flash-wick stability confirmation in LIVE_5S mode
+                            prev_p = self._pending_confirm.get(dedup_key)
+                            if prev_p is not None and prev_p[0] == closed_bar_time and prev_p[1] == direction:
+                                new_cnt = prev_p[2] + 1
+                            else:
+                                new_cnt = 1
+                            self._pending_confirm[dedup_key] = (closed_bar_time, direction, new_cnt)
+                            should_fire = new_cnt >= 2
 
-                    prev_alert = self._last_alerted.get(dedup_key)
-                    if should_fire and prev_alert != (closed_bar_time, direction):
-                        msg = format_telegram_signal_message(
-                            symbol=symbol,
-                            timeframe=timeframe,
-                            decision=final_decision,
-                            quant_h1=trig_rep,
-                            sizing=None,
-                            htf_summary=htf_summary,
-                        )
-                        tg_res = await self.send_telegram_message(msg)
-                        if tg_res.get("sent"):
-                            self._last_alerted[dedup_key] = (closed_bar_time, direction)
-                            self._lock_trade_from_signal(
+                        prev_alert = self._last_alerted.get(dedup_key)
+                        if should_fire and prev_alert != (closed_bar_time, direction):
+                            msg = format_telegram_signal_message(
                                 symbol=symbol,
                                 timeframe=timeframe,
                                 decision=final_decision,
-                                quant_rep=trig_rep,
+                                quant_h1=trig_rep,
+                                sizing=None,
+                                htf_summary=htf_summary,
                             )
-                            self._alerts_sent += 1
-                            alert_sent = True
+                            tg_res = await self.send_telegram_message(msg)
+                            if tg_res.get("sent"):
+                                self._last_alerted[dedup_key] = (closed_bar_time, direction)
+                                self._lock_trade_from_signal(
+                                    symbol=symbol,
+                                    timeframe=timeframe,
+                                    decision=final_decision,
+                                    quant_rep=trig_rep,
+                                )
+                                self._alerts_sent += 1
+                                alert_sent = True
         elif realtime_tick:
             # Reset pending confirmation if live signal vanished on this tick
             self._pending_confirm.pop((symbol, timeframe), None)

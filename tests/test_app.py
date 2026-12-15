@@ -2090,33 +2090,41 @@ async def test_snr_wall_headroom_and_active_trade_lock_lifecycle(
         assert svc.quant_calls == calls_after_lock  # skipped heavy entry scan while locked!
         assert st2["latest_results"]["BTCUSD"]["status"] == "LOCKED_PENDING_LIMIT"
 
-        # B. Test LIMIT_FILLED -> PROFIT_SHIELD_ON (65% TP1) -> TP1_HIT (+Profit Lock 65%) -> PROFIT_LOCK_HIT unlock
+        # B. Test LIMIT_FILLED -> PROFIT_SHIELD_ON (65% TP1 -> +42%) -> TP1_HIT (+90% High-Retention Lock!) -> PROFIT_LOCK_HIT unlock
         ev_fill = await scanner.evaluate_active_trade_tick("BTCUSD", 3748.0, send_alerts=True)
         assert ev_fill["event"] == "LIMIT_FILLED"
         assert "LIMIT TERJEMPUT" in sent_alerts[-1]["text"]
 
-        # Move 70% toward TP1 (3748 -> 3736.8 = +11.2 / 16.0 = 70%) -> activates Profit Shield locking +35% profit!
+        # Move 70% toward TP1 (3748 -> 3736.8 = +11.2 / 16.0 = 70%) -> activates Profit Shield locking +42% (+4.70 pts -> 3743.30)!
         ev_shield = await scanner.evaluate_active_trade_tick("BTCUSD", 3736.8, send_alerts=True)
         assert ev_shield["event"] == "PROFIT_SHIELD_ON"
         assert ev_shield["trade"]["shield_active"] is True
-        assert ev_shield["trade"]["current_sl"] <= 3745.0  # locks >= +35% of +11.2 gain (~3744.08), better than BE 3747!
+        assert ev_shield["trade"]["current_sl"] <= 3743.5  # locks >= +42% of +11.2 gain (~3743.30), stronger than v5.4's 35%!
         assert "PROFIT SHIELD AKTIF" in sent_alerts[-1]["text"]
 
-        # Hit TP1 (3731.5 <= 3732.0) -> locks dynamic Profit Lock SL at +65% gain (3737.28), NOT $0 BE!
+        # Hit TP1 (3731.5 <= 3732.0) -> v6.2 IMMEDIATELY locks 90% of peak/TP1 (>= +14.85 pts -> 3733.15)!
         ev_tp1 = await scanner.evaluate_active_trade_tick("BTCUSD", 3731.5, send_alerts=True)
         assert ev_tp1["event"] == "TP1_HIT"
+        assert ev_tp1["locked"] is True
+        assert ev_tp1["trade"]["current_sl"] <= 3733.7  # >= 90% of 16.0 TP1 locked (vs v5.4's 65% = 3737.6)!
         assert "TP1 SAFE KENA" in sent_alerts[-1]["text"]
-        assert ev_tp1["trade"]["current_sl"] < 3740.0  # locked REAL profit (+65% of peak), much better than BE 3747!
 
-        # Reversal hits Profit Lock -> exits with REAL profit (+10+ pts) instead of $0 BE!
-        ev_lock = await scanner.evaluate_active_trade_tick("BTCUSD", 3739.0, send_alerts=True)
+        # Reversal hits 90% Profit Lock -> exits banking ~90%+ of full TP1 (+14.4+ pts)!
+        ev_lock = await scanner.evaluate_active_trade_tick("BTCUSD", 3735.0, send_alerts=True)
         assert ev_lock["event"] == "PROFIT_LOCK_HIT"
         assert ev_lock["locked"] is False
-        assert ev_lock["trade"]["points_result"] > 9.0
+        assert ev_lock["trade"]["points_result"] >= 14.4
         assert "PROFIT LOCK EXIT" in sent_alerts[-1]["text"]
         assert scanner.get_active_trades_summary()["active_count"] == 0
 
-        # C. Lock again -> test Live Heavy-Math REVERSAL_PROFIT_CLOSE ("BALIK ARAH — CLOSE & AMANKAN PROFIT!")
+        # Anti-Revenge Same-Direction Cooldown blocks immediate re-entry SHORT right after close!
+        svc.bar_t += 900
+        st_cd = await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
+        assert st_cd["latest_results"]["BTCUSD"]["status"] == "COOLDOWN_SAME_DIRECTION"
+        assert scanner.get_active_trades_summary()["active_count"] == 0
+
+        # C. Clear cooldown -> test Live Heavy-Math Predictive REVERSAL_PROFIT_CLOSE (>= 25% TP1 profit!)
+        scanner._same_dir_cooldown.clear()
         await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
         await scanner.evaluate_active_trade_tick("BTCUSD", 3748.0, send_alerts=True, now_ts=1797001000.0)
         rev_close = await scanner.evaluate_active_trade_reversal(
@@ -2125,7 +2133,7 @@ async def test_snr_wall_headroom_and_active_trade_lock_lifecycle(
                 "composite_score": 28.5,
                 "heavy_math": {"kalman_filter": {"kalman_velocity_atr": 0.065, "trend_state": "BULLISH_ACCELERATING"}},
             },
-            live_px=3740.0,  # +8 pts profit (>= 25% of TP1=16)
+            live_px=3740.0,  # +8 pts profit (50% of TP1=16, >= 25%)
             send_alerts=True,
             now_ts=1797001120.0,  # 120s after fill
         )
@@ -2134,7 +2142,8 @@ async def test_snr_wall_headroom_and_active_trade_lock_lifecycle(
         assert rev_close["trade"]["points_result"] == 8.0
         assert "BALIK ARAH TERDETEKSI" in sent_alerts[-1]["text"]
 
-        # D. Lock again -> test EARLY_CUT_REVERSAL before full SL!
+        # D. Clear cooldown -> test EARLY_CUT_REVERSAL before full SL!
+        scanner._same_dir_cooldown.clear()
         svc.bar_t += 900
         await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
         await scanner.evaluate_active_trade_tick("BTCUSD", 3748.0, send_alerts=True, now_ts=1797002000.0)
@@ -2152,7 +2161,8 @@ async def test_snr_wall_headroom_and_active_trade_lock_lifecycle(
         assert early_cut["locked"] is False
         assert "CUT LOSS LEBIH AWAL" in sent_alerts[-1]["text"]
 
-        # E. Lock again -> test TP2_HIT -> TP_MAX_HIT unlock
+        # E. Clear cooldown -> test TP2_HIT (+92% lock) -> TP_MAX_HIT unlock
+        scanner._same_dir_cooldown.clear()
         svc.bar_t += 900
         await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
         await scanner.evaluate_active_trade_tick("BTCUSD", 3748.0, send_alerts=True)  # fill
@@ -2164,7 +2174,8 @@ async def test_snr_wall_headroom_and_active_trade_lock_lifecycle(
         assert ev_max["locked"] is False
         assert "TP MAX KENA (TEMBOK AKHIR)" in sent_alerts[-1]["text"]
 
-        # F. Lock again -> test SL_HIT before TP1 -> unlock
+        # F. Clear cooldown -> test SL_HIT before TP1 -> unlock & 2-bar (30m) cooldown
+        scanner._same_dir_cooldown.clear()
         svc.bar_t += 900
         await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
         await scanner.evaluate_active_trade_tick("BTCUSD", 3748.0, send_alerts=True)  # fill
@@ -2172,8 +2183,11 @@ async def test_snr_wall_headroom_and_active_trade_lock_lifecycle(
         assert ev_sl["event"] == "SL_HIT"
         assert ev_sl["locked"] is False
         assert "STOP LOSS KENA" in sent_alerts[-1]["text"]
+        assert "BTCUSD" in scanner._same_dir_cooldown
+        assert scanner._same_dir_cooldown["BTCUSD"][1] - ev_sl["trade"]["closed_at"] >= 1790.0  # 2 M15 bars = 1800s!
 
-        # G. Lock again -> test manual cancel button cb:cancel_trade:BTCUSD & cb:active_trades
+        # G. Clear cooldown -> test manual cancel button cb:cancel_trade:BTCUSD & cb:active_trades
+        scanner._same_dir_cooldown.clear()
         svc.bar_t += 900
         await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
         assert scanner.get_active_trades_summary()["active_count"] == 1
@@ -2186,6 +2200,7 @@ async def test_snr_wall_headroom_and_active_trade_lock_lifecycle(
         )
         assert r_can["cancelled"] is True
         assert scanner.get_active_trades_summary()["active_count"] == 0
+        assert "BTCUSD" not in scanner._same_dir_cooldown  # manual cancel does NOT lock cooldown!
 
         # H. Verify v5.0 Anti-Climax & Falling-Knife entry gates block bad setups
         climax = _build_binary_decision(
@@ -2326,6 +2341,152 @@ def test_xauusd_v54_price_action_micro_guard_and_direct_now_preserves_btcusd() -
     )
     assert res_btc_lim["allow_trade"] is True
     assert res_btc_lim["decision"] == "EXECUTE_SHORT_LIMIT"
+
+
+def test_v62_high_wr_pareto_strict_gate_and_outlier_sl_cap() -> None:
+    """Verify v6.2 High-WR Pareto Gate: Sniper Wick is confirming telemetry ONLY (never bypasses Heavy-Math/MC),
+    BTCUSD outlier SL is capped <= 2.00u, and XAUUSD keeps Anti-Sweep <= 2.05u."""
+    from quant_engine import (
+        _build_binary_decision,
+        _build_sniper_execution_plan,
+        _detect_sniper_wick_snr_setup,
+        compute_quant_analysis,
+    )
+
+    # 1. Build 30 bars ending with a textbook Bullish Pinbar sweeping Support wall 3700.0
+    candles: list[dict] = []
+    base_ts = 1797000000
+    for i in range(28):
+        p = 3705.0 + (i % 4) * 1.5
+        candles.append({
+            "time": base_ts + i * 900,
+            "open": p,
+            "high": p + 4.0,
+            "low": p - 3.0,
+            "close": p + 0.5,
+            "volume": 0.0,
+        })
+    candles.append({
+        "time": base_ts + 28 * 900,
+        "open": 3706.0,
+        "high": 3707.0,
+        "low": 3701.0,
+        "close": 3702.0,
+        "volume": 0.0,
+    })
+    candles.append({
+        "time": base_ts + 29 * 900,
+        "open": 3703.5,
+        "high": 3706.0,
+        "low": 3697.5,
+        "close": 3705.5,
+        "volume": 0.0,
+    })
+
+    ms = {
+        "support_walls": [3700.0],
+        "resistance_walls": [3715.0, 3722.0],
+        "nearest_support": 3700.0,
+        "nearest_resistance": 3715.0,
+        "recent_swing_lows": [{"price": 3700.0}],
+        "recent_swing_highs": [{"price": 3720.0}],
+    }
+    wick = _detect_sniper_wick_snr_setup(
+        candles=candles,
+        market_structure=ms,
+        volume_profile={"available": True, "has_real_volume": False, "delta_5bar": 0.15, "rvol_ratio": 1.1},
+        kalman_info={"kalman_velocity_atr": 0.01},
+        garch_info={"garch_regime": "NORMAL"},
+        trade_gate={"impulse_3_4_bar_atr": 0.6},
+        market_unit=7.5,
+        price_dec=2,
+    )
+    assert wick["triggered"] is True
+    assert wick["bias"] == "LONG"
+    assert wick["trigger_type"] == "SNIPER_WICK_PINBAR"
+
+    # 2. Verify NO_TRADE_LOW_CONVICTION is NEVER bypassed by a wick alone, and BTCUSD outlier SL is capped <= 2.00u
+    plan_no_trade = _build_sniper_execution_plan(
+        timeframe="M15",
+        bias="LONG",
+        last_close=3705.5,
+        highs=[c["high"] for c in candles],
+        lows=[c["low"] for c in candles],
+        ema21=3704.0,
+        atr_safe=7.5,
+        market_structure=ms,
+        price_dec=2,
+        trade_gate_status="NO_TRADE_LOW_CONVICTION",
+        symbol="XAUUSD",
+        regime_mode="BALANCED",
+        sniper_wick_setup=wick,
+    )
+    assert plan_no_trade["recommended_entry_mode"] == "NO_ORDER"
+    assert plan_no_trade["structural_sl_atr_mult"] <= 2.05
+
+    plan_btc = _build_sniper_execution_plan(
+        timeframe="M15",
+        bias="LONG",
+        last_close=3705.5,
+        highs=[c["high"] for c in candles],
+        lows=[c["low"] for c in candles],
+        ema21=3704.0,
+        atr_safe=7.5,
+        market_structure={"support_walls": [3650.0], "resistance_walls": [3735.0]},
+        price_dec=2,
+        trade_gate_status="CLEAR",
+        symbol="BTCUSD",
+        regime_mode="TRENDING",
+        sniper_wick_setup=wick,
+    )
+    assert plan_btc["structural_sl_atr_mult"] <= 2.00
+
+    # 3. Verify Binary Decision BLOCKS weak conviction / weak Monte Carlo even when Sniper Wick fired (prevents WR downgrade!)
+    dec_blocked = _build_binary_decision(
+        bias="LONG",
+        trade_gate={"status": "NO_TRADE_LOW_CONVICTION", "impulse_3_4_bar_atr": 0.6, "dist_ema21_atr": 0.3},
+        kalman={"kalman_velocity_atr": 0.005, "price_vs_kalman_atr": 0.05},
+        garch={"garch_regime": "NORMAL", "vol_expansion_ratio": 0.95},
+        ou={"ou_regime": "MODERATE_MEAN_REVERSION", "ou_zscore": -0.2},
+        monte_carlo={"prob_full_sl_pct": 48.0, "prob_hit_tp1_pct": 52.0, "expected_value_r": 0.22},
+        recommended_entry_mode="MARKET_NOW",
+        headroom_to_wall_atr=1.25,
+        confidence_pct=22.0,
+        symbol="XAUUSD",
+        sniper_wick_setup=wick,
+    )
+    assert dec_blocked["allow_trade"] is False
+    assert dec_blocked["decision"] == "HARD_NO_TRADE"
+
+    # 4. Verify Binary Decision approves with SNIPER_WICK_CONFIRMED_NOW when ALL strict Heavy-Math gates pass!
+    dec_ok = _build_binary_decision(
+        bias="LONG",
+        trade_gate={"status": "CLEAR", "impulse_3_4_bar_atr": 0.6, "dist_ema21_atr": 0.3},
+        kalman={"kalman_velocity_atr": 0.05, "price_vs_kalman_atr": 0.15, "trend_state": "BULLISH_ACCELERATING"},
+        garch={"garch_regime": "NORMAL", "vol_expansion_ratio": 0.95},
+        ou={"ou_regime": "MODERATE_MEAN_REVERSION", "ou_zscore": -0.2},
+        monte_carlo={"prob_full_sl_pct": 34.0, "prob_hit_tp1_pct": 66.0, "expected_value_r": 0.45},
+        recommended_entry_mode="MARKET_NOW",
+        headroom_to_wall_atr=1.25,
+        confidence_pct=78.0,
+        symbol="XAUUSD",
+        sniper_wick_setup=wick,
+    )
+    assert dec_ok["allow_trade"] is True
+    assert dec_ok["decision"] == "EXECUTE_LONG_NOW"
+    assert dec_ok["execution_style"] == "SNIPER_WICK_CONFIRMED_NOW"
+
+    # 5. End-to-end compute_quant_analysis check: Anti-Sweep SL <= 2.05u & realistic TP Max <= 5.0u
+    rep = compute_quant_analysis("XAUUSD", "M15", candles)
+    sp = rep["sniper_execution_plan"]
+    unit = float(sp["adaptive_market_unit"])
+    ent = float(sp["entry_price_active"])
+    sl_d = abs(ent - float(sp["structural_stop_loss"]))
+    tpm_d = abs(float(sp["tp_max_math"]) - ent)
+    assert sl_d <= 2.05 * unit + 0.05
+    assert tpm_d <= 5.00 * unit + 0.15
+
+
 
 
 
