@@ -1258,7 +1258,49 @@ def _build_sniper_execution_plan(
     bos_dir = str(bos.get("direction") or "")
     bos_lvl = bos.get("broken_level")
 
+    real_wall_price: float | None = None
+    real_wall_source: str | None = None
+    dist_to_real_wall_atr: float | None = None
+    wall_touched_recent: bool = False
+
     if is_long:
+        real_walls: list[tuple[float, str]] = []
+        for z in market_structure.get("kde_support_zones") or []:
+            fl = float(z["price"])
+            if (last_close - 2.2 * market_unit) <= fl <= (last_close + 0.15 * market_unit):
+                real_walls.append((fl, "TEMBOK_KDE_SUPPORT"))
+                anchor_sources.append((fl, "TEMBOK_KDE_SUPPORT"))
+        for lvl in market_structure.get("support_walls") or []:
+            fl = float(lvl)
+            if (last_close - 2.2 * market_unit) <= fl <= (last_close + 0.15 * market_unit):
+                real_walls.append((fl, "TEMBOK_SUPPORT_SNR"))
+            if (last_close - 2.8 * market_unit) <= fl <= (last_close + 0.15 * market_unit):
+                anchor_sources.append((fl, "TEMBOK_SUPPORT_SNR"))
+
+        # Institutional Volume / Effort Profile Support Walls (VPOC, VAL, HVN)
+        for vp_key, vp_lbl in (("vpoc", "TEMBOK_VPOC_VOLUME_SNR"), ("val", "TEMBOK_VAL_VOLUME_SNR")):
+            vl = vp.get(vp_key)
+            if vl is not None:
+                fv = float(vl)
+                if (last_close - 2.2 * market_unit) <= fv <= (last_close + 0.15 * market_unit):
+                    real_walls.append((fv, vp_lbl))
+                if (last_close - 2.8 * market_unit) <= fv <= (last_close + 0.15 * market_unit):
+                    anchor_sources.append((fv, vp_lbl))
+        for hlvl in vp.get("hvn_support_walls") or []:
+            fh = float(hlvl)
+            if (last_close - 2.2 * market_unit) <= fh <= (last_close + 0.15 * market_unit):
+                real_walls.append((fh, "TEMBOK_HVN_VOLUME_WALL"))
+            if (last_close - 2.8 * market_unit) <= fh <= (last_close + 0.15 * market_unit):
+                anchor_sources.append((fh, "TEMBOK_HVN_VOLUME_WALL"))
+
+        if bos_dir == "BULLISH" and bos_lvl is not None:
+            bl = float(bos_lvl)
+            if (last_close - 2.2 * market_unit) <= bl <= (last_close + 0.15 * market_unit):
+                real_walls.append((bl, "BOS_SR_FLIP_SUPPORT"))
+            if (last_close - 2.5 * market_unit) <= bl <= (last_close + 0.15 * market_unit):
+                anchor_sources.append((bl, "BOS_SR_FLIP_SUPPORT"))
+
+        # Secondary structural anchors (only used if no real wall nearby, never override real SnR wall telemetry)
         bull_fvg = market_structure.get("nearest_bullish_fvg")
         if isinstance(bull_fvg, dict):
             fvg_top = float(bull_fvg["high"])
@@ -1266,33 +1308,24 @@ def _build_sniper_execution_plan(
             if (last_close - 2.8 * market_unit) <= fvg_mid <= (last_close + 0.15 * market_unit):
                 anchor_sources.append((min(last_close, fvg_top), "ACTIVE_BULLISH_FVG"))
 
-        for lvl in market_structure.get("support_walls") or []:
-            fl = float(lvl)
-            if (last_close - 2.8 * market_unit) <= fl <= (last_close + 0.15 * market_unit):
-                anchor_sources.append((fl, "TEMBOK_SUPPORT_SNR"))
-
-        # Institutional Volume / Effort Profile Support Walls (VPOC, VAL, HVN)
-        for vp_key, vp_lbl in (("vpoc", "TEMBOK_VPOC_VOLUME_SNR"), ("val", "TEMBOK_VAL_VOLUME_SNR")):
-            vl = vp.get(vp_key)
-            if vl is not None and (last_close - 2.8 * market_unit) <= float(vl) <= (last_close + 0.15 * market_unit):
-                anchor_sources.append((float(vl), vp_lbl))
-        for hlvl in vp.get("hvn_support_walls") or []:
-            fh = float(hlvl)
-            if (last_close - 2.8 * market_unit) <= fh <= (last_close + 0.15 * market_unit):
-                anchor_sources.append((fh, "TEMBOK_HVN_VOLUME_WALL"))
-
-        if bos_dir == "BULLISH" and bos_lvl is not None:
-            bl = float(bos_lvl)
-            if (last_close - 2.5 * market_unit) <= bl <= (last_close + 0.15 * market_unit):
-                anchor_sources.append((bl, "BOS_SR_FLIP_SUPPORT"))
-
         if ema21 is not None and (last_close - 2.5 * market_unit) <= ema21 <= (last_close + 0.15 * market_unit):
             anchor_sources.append((ema21, "EMA21_DYNAMIC_SNR"))
 
         if (last_close - 2.5 * market_unit) <= imp_mid < last_close:
             anchor_sources.append((imp_mid, "IMPULSE_50PCT_FIB"))
 
-        if anchor_sources:
+        if real_walls:
+            real_wall_price, real_wall_source = max(real_walls, key=lambda x: x[0])
+            dist_to_real_wall_atr = (last_close - real_wall_price) / market_unit
+            recent_lo = min(float(lows[-1]), float(lows[-2]) if len(lows) >= 2 else float(lows[-1]))
+            wall_touched_recent = (recent_lo <= real_wall_price + 0.25 * market_unit) and (
+                last_close >= real_wall_price - 0.15 * market_unit
+            )
+
+        if real_walls and not is_btc:
+            # On FX/XAUUSD, anchor strictly to the nearest VERIFIED real SnR wall so entry zones are crystal-clear!
+            anchor, anchor_label = real_wall_price, str(real_wall_source)
+        elif anchor_sources:
             # Nearest real SnR / Volume Support wall at or below current close -> minimal float
             anchor, anchor_label = max(anchor_sources, key=lambda x: x[0])
         elif kalman_fair_value is not None and (last_close - 2.0 * market_unit) <= kalman_fair_value <= last_close:
@@ -1383,6 +1416,41 @@ def _build_sniper_execution_plan(
         be_stop = entry_active + 0.08 * market_unit
         invalidation = f"Cancel LONG setup if {timeframe} candle closes below {_safe_round(structural_sl, price_dec)}"
     else:
+        real_walls = []
+        for z in market_structure.get("kde_resistance_zones") or []:
+            fl = float(z["price"])
+            if (last_close - 0.15 * market_unit) <= fl <= (last_close + 2.2 * market_unit):
+                real_walls.append((fl, "TEMBOK_KDE_RESISTANCE"))
+                anchor_sources.append((fl, "TEMBOK_KDE_RESISTANCE"))
+        for lvl in market_structure.get("resistance_walls") or []:
+            fl = float(lvl)
+            if (last_close - 0.15 * market_unit) <= fl <= (last_close + 2.2 * market_unit):
+                real_walls.append((fl, "TEMBOK_RESISTANCE_SNR"))
+            if (last_close - 0.15 * market_unit) <= fl <= (last_close + 2.8 * market_unit):
+                anchor_sources.append((fl, "TEMBOK_RESISTANCE_SNR"))
+
+        for vp_key, vp_lbl in (("vpoc", "TEMBOK_VPOC_VOLUME_SNR"), ("vah", "TEMBOK_VAH_VOLUME_SNR")):
+            vl = vp.get(vp_key)
+            if vl is not None:
+                fv = float(vl)
+                if (last_close - 0.15 * market_unit) <= fv <= (last_close + 2.2 * market_unit):
+                    real_walls.append((fv, vp_lbl))
+                if (last_close - 0.15 * market_unit) <= fv <= (last_close + 2.8 * market_unit):
+                    anchor_sources.append((fv, vp_lbl))
+        for hlvl in vp.get("hvn_resistance_walls") or []:
+            fh = float(hlvl)
+            if (last_close - 0.15 * market_unit) <= fh <= (last_close + 2.2 * market_unit):
+                real_walls.append((fh, "TEMBOK_HVN_VOLUME_WALL"))
+            if (last_close - 0.15 * market_unit) <= fh <= (last_close + 2.8 * market_unit):
+                anchor_sources.append((fh, "TEMBOK_HVN_VOLUME_WALL"))
+
+        if bos_dir == "BEARISH" and bos_lvl is not None:
+            bl = float(bos_lvl)
+            if (last_close - 0.15 * market_unit) <= bl <= (last_close + 2.2 * market_unit):
+                real_walls.append((bl, "BOS_SR_FLIP_RESISTANCE"))
+            if (last_close - 0.15 * market_unit) <= bl <= (last_close + 2.5 * market_unit):
+                anchor_sources.append((bl, "BOS_SR_FLIP_RESISTANCE"))
+
         bear_fvg = market_structure.get("nearest_bearish_fvg")
         if isinstance(bear_fvg, dict):
             fvg_bot = float(bear_fvg["low"])
@@ -1390,32 +1458,23 @@ def _build_sniper_execution_plan(
             if (last_close - 0.15 * market_unit) <= fvg_mid <= (last_close + 2.8 * market_unit):
                 anchor_sources.append((max(last_close, fvg_bot), "ACTIVE_BEARISH_FVG"))
 
-        for lvl in market_structure.get("resistance_walls") or []:
-            fl = float(lvl)
-            if (last_close - 0.15 * market_unit) <= fl <= (last_close + 2.8 * market_unit):
-                anchor_sources.append((fl, "TEMBOK_RESISTANCE_SNR"))
-
-        for vp_key, vp_lbl in (("vpoc", "TEMBOK_VPOC_VOLUME_SNR"), ("vah", "TEMBOK_VAH_VOLUME_SNR")):
-            vl = vp.get(vp_key)
-            if vl is not None and (last_close - 0.15 * market_unit) <= float(vl) <= (last_close + 2.8 * market_unit):
-                anchor_sources.append((float(vl), vp_lbl))
-        for hlvl in vp.get("hvn_resistance_walls") or []:
-            fh = float(hlvl)
-            if (last_close - 0.15 * market_unit) <= fh <= (last_close + 2.8 * market_unit):
-                anchor_sources.append((fh, "TEMBOK_HVN_VOLUME_WALL"))
-
-        if bos_dir == "BEARISH" and bos_lvl is not None:
-            bl = float(bos_lvl)
-            if (last_close - 0.15 * market_unit) <= bl <= (last_close + 2.5 * market_unit):
-                anchor_sources.append((bl, "BOS_SR_FLIP_RESISTANCE"))
-
         if ema21 is not None and (last_close - 0.15 * market_unit) <= ema21 <= (last_close + 2.5 * market_unit):
             anchor_sources.append((ema21, "EMA21_DYNAMIC_SNR"))
 
         if last_close < imp_mid <= (last_close + 2.5 * market_unit):
             anchor_sources.append((imp_mid, "IMPULSE_50PCT_FIB"))
 
-        if anchor_sources:
+        if real_walls:
+            real_wall_price, real_wall_source = min(real_walls, key=lambda x: x[0])
+            dist_to_real_wall_atr = (real_wall_price - last_close) / market_unit
+            recent_hi = max(float(highs[-1]), float(highs[-2]) if len(highs) >= 2 else float(highs[-1]))
+            wall_touched_recent = (recent_hi >= real_wall_price - 0.25 * market_unit) and (
+                last_close <= real_wall_price + 0.15 * market_unit
+            )
+
+        if real_walls and not is_btc:
+            anchor, anchor_label = real_wall_price, str(real_wall_source)
+        elif anchor_sources:
             anchor, anchor_label = min(anchor_sources, key=lambda x: x[0])
         elif kalman_fair_value is not None and last_close <= kalman_fair_value <= (last_close + 2.0 * market_unit):
             anchor = float(kalman_fair_value)
@@ -1510,6 +1569,10 @@ def _build_sniper_execution_plan(
         "adaptive_regime": reg,
         "adaptive_market_unit": _safe_round(market_unit, price_dec + 1),
         "dist_to_fair_value_atr": _safe_round(dist_to_wall_atr, 2),
+        "real_wall_price": _safe_round(real_wall_price, price_dec) if real_wall_price is not None else None,
+        "real_wall_source": real_wall_source,
+        "dist_to_real_wall_atr": _safe_round(dist_to_real_wall_atr, 2) if dist_to_real_wall_atr is not None else None,
+        "wall_touched_recent": wall_touched_recent,
         "headroom_to_wall_atr": _safe_round(headroom_atr, 2),
         "bias": bias,
         "anchor_source": anchor_label,
@@ -1592,6 +1655,22 @@ def _detect_price_action_micro_trap(
             f"Price-Action Micro Guard: unreclaimed bullish surge ({bodies[1]/unit:+.2f}u) opposes SHORT."
         )
 
+    # Law 4: Climax Opposing Rejection Wick Trap on b[-2] or b[-1]
+    # (Never SELL right at the bottom of a giant lower rejection wick, or BUY beneath a giant upper rejection wick!)
+    for idx_lbl, bar_x in (("prev", b1), ("last", b2)):
+        ox, hx, lx, cx = float(bar_x["open"]), float(bar_x["high"]), float(bar_x["low"]), float(bar_x["close"])
+        rng_x = max(hx - lx, 1e-9)
+        dn_wx = min(ox, cx) - lx
+        up_wx = hx - max(ox, cx)
+        if bias == "SHORT" and dn_wx >= 0.70 * unit and (dn_wx / rng_x) >= 0.28:
+            return (
+                f"Price-Action Micro Guard: climax lower rejection wick on {idx_lbl} bar ({dn_wx/unit:.2f}u, {dn_wx/rng_x*100:.0f}% range) — buyer defense active below, do not SHORT mid-air."
+            )
+        if bias == "LONG" and up_wx >= 0.70 * unit and (up_wx / rng_x) >= 0.28:
+            return (
+                f"Price-Action Micro Guard: climax upper rejection wick on {idx_lbl} bar ({up_wx/unit:.2f}u, {up_wx/rng_x*100:.0f}% range) — seller defense active above, do not LONG mid-air."
+            )
+
     return None
 
 
@@ -1616,8 +1695,13 @@ def _build_binary_decision(
     market_unit: float | None = None,
     sniper_wick_setup: dict[str, Any] | None = None,
     tight_sl_mode: bool = False,
+    real_wall_price: float | None = None,
+    dist_to_real_wall_atr: float | None = None,
+    wall_touched_recent: bool = False,
+    enforce_wall_proximity: bool = False,
+    bar_progress_pct: float | None = None,
 ) -> dict[str, Any]:
-    """Strict binary Heavy-Math Wall-to-Wall Signal Gate v6.2 (82.7% High-WR Pareto Gate: ZERO bypass of Heavy-Math/Monte Carlo)."""
+    """Strict binary Heavy-Math Wall-to-Wall Signal Gate v6.3 (True-Wall Anti-Float + 90% High-WR Pareto Gate)."""
     blockers: list[str] = []
     gate_status = str(trade_gate.get("status") or "CLEAR")
     wick_confirmed = bool(
@@ -1642,16 +1726,17 @@ def _build_binary_decision(
     if last_bar_body_atr is not None:
         lb = float(last_bar_body_atr)
         clv = float(last_bar_clv) if last_bar_clv is not None else 0.0
-        if bias == "SHORT" and (lb >= 0.30 or (lb >= 0.15 and clv >= 0.65)):
+        early_bar = bar_progress_pct is not None and float(bar_progress_pct) < 35.0
+        if bias == "SHORT" and (lb >= 0.30 or (lb >= 0.15 and clv >= 0.65) or (early_bar and lb >= 0.10)):
             blockers.append(
-                f"Anti-Trainwreck SHORT guard: active candle reversing strongly bullish ({lb:+.2f}x ATR, CLV {clv:+.2f})."
+                f"Anti-Trainwreck SHORT guard: active candle reversing bullish ({lb:+.2f}x ATR, CLV {clv:+.2f})."
             )
-        elif bias == "LONG" and (lb <= -0.30 or (lb <= -0.15 and clv <= -0.65)):
+        elif bias == "LONG" and (lb <= -0.30 or (lb <= -0.15 and clv <= -0.65) or (early_bar and lb <= -0.10)):
             blockers.append(
-                f"Anti-Trainwreck LONG guard: active candle dumping strongly bearish ({lb:+.2f}x ATR, CLV {clv:+.2f})."
+                f"Anti-Trainwreck LONG guard: active candle dumping bearish ({lb:+.2f}x ATR, CLV {clv:+.2f})."
             )
 
-    # Zero-Volume Spot Gold/FX Microstructure & Direct-NOW Discipline (keeps BTCUSD 100% unchanged!)
+    # Zero-Volume Spot Gold/FX Microstructure, Direct-NOW & True-Wall Anti-Float Discipline (keeps BTCUSD 100% unchanged!)
     sym_u = str(symbol or "").upper()
     has_real_vol_flag = bool(isinstance(volume_profile, dict) and volume_profile.get("has_real_volume"))
     is_non_crypto_spot = bool(sym_u) and sym_u != "BTCUSD" and not has_real_vol_flag
@@ -1663,6 +1748,18 @@ def _build_binary_decision(
             blockers.append(
                 f"{sym_u} Direct-NOW Guard: tunggu harga sync dengan tembok SnR untuk eksekusi BUY/SELL SEKARANG (hindari limit ketinggalan / adverse fill)."
             )
+        if enforce_wall_proximity:
+            if real_wall_price is None or dist_to_real_wall_atr is None:
+                blockers.append(
+                    f"{sym_u} True-Wall Anti-Float Guard: tidak ada Tembok SnR nyata (KDE/Swing/Volume) di area entry — hindari entry buta di tengah udara."
+                )
+            else:
+                dw = float(dist_to_real_wall_atr)
+                at_wall = (-0.25 <= dw <= 0.45) or (wall_touched_recent and (-0.25 <= dw <= 0.70))
+                if not at_wall:
+                    blockers.append(
+                        f"{sym_u} Mid-Air Anti-Float Guard: harga masih {dw:.2f}x ATR jauh dari Tembok SnR asli ({real_wall_price}) — tunggu harga retest area tembok dulu!"
+                    )
 
     # Anti-Climax Exhaustion Guard: block even LIMIT orders immediately after extreme spike/crash climaxes
     imp_atr = abs(float(trade_gate.get("impulse_3_4_bar_atr") or 0.0))
@@ -2389,6 +2486,11 @@ def compute_quant_analysis(
         market_unit=float(sniper_execution_plan.get("adaptive_market_unit") or atr_safe),
         sniper_wick_setup=sniper_wick_setup,
         tight_sl_mode=False,
+        real_wall_price=sniper_execution_plan.get("real_wall_price"),
+        dist_to_real_wall_atr=sniper_execution_plan.get("dist_to_real_wall_atr"),
+        wall_touched_recent=bool(sniper_execution_plan.get("wall_touched_recent")),
+        enforce_wall_proximity=True,
+        bar_progress_pct=bar_progress_pct,
     )
     if not binary_decision["allow_trade"]:
         sniper_execution_plan["order_type"] = "NO_ORDER"

@@ -240,17 +240,29 @@ def format_telegram_signal_message(
         "<b>🎯 Area Entry &amp; SL (Anti-Sweep Heavy-Math)</b>",
     ]
 
+    real_wall_px = sniper.get("real_wall_price")
+    real_wall_src = sniper.get("real_wall_source") or sniper.get("anchor_source")
+    real_wall_dist = sniper.get("dist_to_real_wall_atr")
+    wall_touch_tag = " · Sentuh Tembok ✅" if sniper.get("wall_touched_recent") else ""
+
     if is_now:
         lines.append(
-            f"• Entry Sekarang: <code>{entry_active}</code> (Pas di Fair Value · {sniper.get('anchor_source')})"
+            f"• Entry Sekarang: <code>{entry_active}</code> (Sync Tembok · {sniper.get('anchor_source')})"
         )
+        if real_wall_px is not None:
+            dist_txt = f" · Jarak {real_wall_dist}× ATR" if real_wall_dist is not None else ""
+            lines.append(
+                f"• 🧱 Tembok SnR Entry: <code>{real_wall_px}</code> ({real_wall_src}{dist_txt}{wall_touch_tag})"
+            )
         lines.append(
-            f"• Zona Pullback Cadangan: <code>{sniper.get('entry_zone_low')} – {sniper.get('entry_zone_high')}</code>"
+            f"• Zona Area Tembok: <code>{sniper.get('entry_zone_low')} – {sniper.get('entry_zone_high')}</code>"
         )
     else:
         lines.append(
             f"• Zona Limit: <code>{sniper.get('entry_zone_low')} – {sniper.get('entry_zone_high')}</code> ({sniper.get('anchor_source')})"
         )
+        if real_wall_px is not None:
+            lines.append(f"• 🧱 Tembok SnR Entry: <code>{real_wall_px}</code> ({real_wall_src})")
         lines.append(f"• Titik Ideal Limit: <code>{sniper.get('preferred_limit_entry')}</code>")
 
     lines.extend(

@@ -2487,6 +2487,124 @@ def test_v62_high_wr_pareto_strict_gate_and_outlier_sl_cap() -> None:
     assert tpm_d <= 5.00 * unit + 0.15
 
 
+def test_v63_true_wall_anti_float_and_climax_wick_guard() -> None:
+    """Verify v6.3 blocks mid-air FX/XAUUSD entries, climax rejection-wick traps, and early forming-bar bounces while preserving BTCUSD."""
+    from quant_engine import _build_binary_decision
+    from scanner import format_telegram_signal_message
+
+    base_args = dict(
+        bias="SHORT",
+        trade_gate={"status": "CLEAR", "impulse_3_4_bar_atr": -0.8, "dist_ema21_atr": -0.5},
+        kalman={"kalman_velocity_atr": -0.05, "price_vs_kalman_atr": -0.15, "trend_state": "BEARISH_ACCELERATING"},
+        garch={"garch_regime": "NORMAL", "vol_expansion_ratio": 1.0},
+        ou={"ou_regime": "MODERATE_MEAN_REVERSION", "ou_zscore": 0.2},
+        monte_carlo={"prob_full_sl_pct": 32.0, "prob_hit_tp1_pct": 68.0, "expected_value_r": 0.4},
+        recommended_entry_mode="MARKET_NOW",
+        headroom_to_wall_atr=1.5,
+        confidence_pct=92.0,
+        market_unit=0.00041,
+        enforce_wall_proximity=True,
+    )
+
+    # 1. EURUSD mid-air (1.06u away from real wall 1.07347) -> BLOCKED!
+    mid_air = _build_binary_decision(
+        **base_args,
+        symbol="EURUSD",
+        real_wall_price=1.07347,
+        dist_to_real_wall_atr=1.06,
+        wall_touched_recent=False,
+    )
+    assert mid_air["allow_trade"] is False
+    assert any("Mid-Air Anti-Float" in b for b in mid_air["blockers"])
+
+    # 2. EURUSD hugging real KDE wall (0.22u) -> ALLOWED!
+    at_wall = _build_binary_decision(
+        **base_args,
+        symbol="EURUSD",
+        real_wall_price=1.07347,
+        dist_to_real_wall_atr=0.22,
+        wall_touched_recent=True,
+    )
+    assert at_wall["allow_trade"] is True
+    assert at_wall["decision"] == "EXECUTE_SHORT_NOW"
+
+    # 3. Law 4 Climax lower rejection wick (exact EURUSD 1797314400 pattern: 5.5 pip bottom wick = 1.33u) -> BLOCKED!
+    climax_bars = [
+        {"open": 1.07346, "high": 1.07386, "low": 1.07342, "close": 1.07382},
+        {"open": 1.07377, "high": 1.07395, "low": 1.07235, "close": 1.07290},
+        {"open": 1.07295, "high": 1.07320, "low": 1.07278, "close": 1.07303},
+    ]
+    wick_trap = _build_binary_decision(
+        **base_args,
+        symbol="EURUSD",
+        real_wall_price=1.07347,
+        dist_to_real_wall_atr=0.20,
+        wall_touched_recent=True,
+        recent_candles=climax_bars,
+    )
+    assert wick_trap["allow_trade"] is False
+    assert any("climax lower rejection wick" in b.lower() for b in wick_trap["blockers"])
+
+    # 4. Early forming-bar counter-bounce (10% into M15 bar bouncing green +0.12u on SHORT) -> BLOCKED!
+    early_bounce = _build_binary_decision(
+        **base_args,
+        symbol="GBPUSD",
+        real_wall_price=1.28346,
+        dist_to_real_wall_atr=0.20,
+        wall_touched_recent=True,
+        last_bar_body_atr=0.12,
+        last_bar_clv=0.40,
+        bar_progress_pct=10.0,
+    )
+    assert early_bounce["allow_trade"] is False
+    assert any("Anti-Trainwreck SHORT" in b for b in early_bounce["blockers"])
+
+    # 5. BTCUSD remains untouched by FX mid-air/climax-wick blocks!
+    btc_ok = _build_binary_decision(
+        **base_args,
+        symbol="BTCUSD",
+        real_wall_price=None,
+        dist_to_real_wall_atr=None,
+        recent_candles=climax_bars,
+    )
+    assert btc_ok["allow_trade"] is True
+
+    # 6. Telegram card displays explicit Tembok SnR Entry price & touch badge
+    msg = format_telegram_signal_message(
+        symbol="EURUSD",
+        timeframe="M15",
+        decision="EXECUTE_SHORT_NOW",
+        quant_h1={
+            "regime_mode": "TRENDING",
+            "confidence_pct": 92.0,
+            "sniper_execution_plan": {
+                "entry_price_active": 1.07340,
+                "entry_zone_low": 1.07340,
+                "entry_zone_high": 1.07355,
+                "anchor_source": "TEMBOK_KDE_RESISTANCE",
+                "real_wall_price": 1.07347,
+                "real_wall_source": "TEMBOK_KDE_RESISTANCE",
+                "dist_to_real_wall_atr": 0.17,
+                "wall_touched_recent": True,
+                "structural_stop_loss": 1.07410,
+                "structural_sl_atr_mult": 1.70,
+                "break_even_stop_after_tp1": 1.07335,
+                "tp1_math": 1.07280,
+                "tp2_math": 1.07230,
+                "tp_max_math": 1.07160,
+            },
+            "heavy_math": {"monte_carlo_first_passage": {"prob_hit_tp1_pct": 68.0, "prob_full_sl_pct": 32.0}},
+            "candle_confirmation": {"evaluation_mode": "REALTIME_LIVE_5S"},
+        },
+        sizing=None,
+        htf_summary={},
+    )
+    assert "Tembok SnR Entry" in msg
+    assert "1.07347" in msg
+    assert "Sentuh Tembok" in msg
+
+
+
 
 
 
