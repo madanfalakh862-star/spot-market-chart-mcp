@@ -30,6 +30,7 @@ import httpx
 
 from config import SYMBOLS, TIMEFRAMES, normalize_symbol, normalize_timeframe
 from market_data import MarketDataError, MarketDataService, _is_fx_market_closed, market_service
+from trade_journal import TradeJournalStore
 
 ALLOWED_SCAN_TIMEFRAMES = ("M15", "H1")
 
@@ -734,6 +735,7 @@ class AutoScannerService:
         per_symbol_timeout_sec: float = 45.0,
         persist_state: bool = False,
         state_file: str | Path | None = None,
+        journal_db_path: str | Path | None = None,
     ) -> None:
         self._service = service or market_service
         self._persist_state = bool(persist_state or state_file)
@@ -741,6 +743,12 @@ class AutoScannerService:
             Path(state_file) if state_file else (_default_state_file() if persist_state else None)
         )
         self._state_restored = False
+        resolved_journal_path: str | Path | None = (
+            journal_db_path
+            if journal_db_path is not None
+            else (None if self._persist_state else ":memory:")
+        )
+        self._journal = TradeJournalStore(resolved_journal_path)
         self._external_http = http_client
         self._owned_http: httpx.AsyncClient | None = None
         self._inter_symbol_delay_sec = float(inter_symbol_delay_sec)
@@ -1085,6 +1093,24 @@ class AutoScannerService:
         tp2 = float(sniper.get("tp2_math") or sniper.get("take_profit_2r") or tp1)
         tp_max = float(sniper.get("tp_max_math") or sniper.get("take_profit_3r") or tp2)
         now_ts = time.time()
+        hm = quant_rep.get("heavy_math") or {}
+        kalman = hm.get("kalman_filter") or {}
+        garch = hm.get("garch_volatility") or {}
+        mc = hm.get("monte_carlo") or {}
+        entry_quant_meta = {
+            "regime_mode": quant_rep.get("regime_mode"),
+            "confidence_pct": quant_rep.get("confidence_pct"),
+            "composite_score": quant_rep.get("composite_score"),
+            "kalman_state": kalman.get("trend_state"),
+            "kalman_vel_atr": kalman.get("velocity_atr_ratio"),
+            "garch_regime": garch.get("garch_regime"),
+            "kde_wall_price": sniper.get("entry_anchor_price"),
+            "kde_wall_score": sniper.get("entry_anchor_score"),
+            "prob_tp1_pct": mc.get("prob_hit_tp1_pct"),
+            "prob_sl_pct": mc.get("prob_full_sl_pct"),
+            "anchor_source": sniper.get("entry_anchor_source"),
+            "sl_source": sniper.get("sl_wall_source"),
+        }
 
         trade = {
             "id": f"{symbol}-{timeframe}-{closed_bar_time}",
@@ -1103,6 +1129,7 @@ class AutoScannerService:
             "profit_lock_sl": None,
             "shield_active": False,
             "peak_price": entry_px,
+            "max_adverse_price": entry_px,
             "tp1": tp1,
             "tp2": tp2,
             "tp_max": tp_max,
@@ -1114,6 +1141,7 @@ class AutoScannerService:
             "closed_bar_time": closed_bar_time,
             "last_rev_check_ts": 0.0,
             "reversal_reason": None,
+            "entry_quant_meta": entry_quant_meta,
         }
         trade["wick_watermark"] = int(now_ts // 60) * 60 + 60
         trade["last_checked_ts"] = now_ts
@@ -1134,6 +1162,10 @@ class AutoScannerService:
         entry = float(trade["entry_price"])
         is_long = trade["direction"] == "LONG"
         diff = (exit_price - entry) if is_long else (entry - exit_price)
+        peak_px = float(trade.get("peak_price") or entry)
+        adv_px = float(trade.get("max_adverse_price") or entry)
+        mfe_peak = max(0.0, (peak_px - entry) if is_long else (entry - peak_px))
+        mae_adverse = max(0.0, (entry - adv_px) if is_long else (adv_px - entry))
         closed_at = time.time()
         record = {
             **trade,
@@ -1141,12 +1173,19 @@ class AutoScannerService:
             "outcome": outcome,
             "exit_price": round(float(exit_price), dec),
             "points_result": round(diff, dec),
+            "mae_adverse": round(mae_adverse, dec),
+            "mfe_peak": round(mfe_peak, dec),
             "closed_at": closed_at,
         }
         self._trade_history.insert(0, record)
         if len(self._trade_history) > 20:
             self._trade_history = self._trade_history[:20]
         self._pending_confirm.pop((symbol, str(trade["timeframe"])), None)
+        # Persist real executed trade into SQLite Trade Journal (never interrupts live radar on disk error)
+        try:
+            self._journal.log_closed_trade(record)
+        except Exception as exc:  # pragma: no cover
+            self._last_error = f"Trade journal log failed: {exc.__class__.__name__}: {exc}"
         # v6.2 Smart Anti-Revenge Cooldown:
         # - After SL_HIT / EARLY_CUT_REVERSAL: block same-direction re-entry for 2 full bars (30m M15 / 2h H1)
         # - After winning close: block same-direction re-entry for 1 full bar (15m M15 / 1h H1) to kill 1-minute intra-bar re-entries without blocking trend continuations!
@@ -1252,16 +1291,19 @@ class AutoScannerService:
                     return await _close("CANCEL_EXPIRED", px)
                 self._save_state()
                 return {"locked": True, "event": None, "trade": dict(trade)}
-            # Limit fills at limit price; reset peak to entry
+            # Limit fills at limit price; reset peak & adverse to entry
             trade["status"] = "ACTIVE"
             trade["filled_at"] = now
             trade["peak_price"] = entry
+            trade["max_adverse_price"] = entry
             await _emit("LIMIT_FILLED", entry)
 
-        # status == "ACTIVE": update peak MFE first
+        # status == "ACTIVE": update peak MFE and max adverse MAE first
         prev_peak = float(trade.get("peak_price") or entry)
         new_peak = max(prev_peak, favorable) if is_long else min(prev_peak, favorable)
         trade["peak_price"] = new_peak
+        prev_adv = float(trade.get("max_adverse_price") or entry)
+        trade["max_adverse_price"] = min(prev_adv, adverse) if is_long else max(prev_adv, adverse)
         peak_fav = max(0.0, (new_peak - entry) if is_long else (entry - new_peak))
 
         def _compute_profit_lock_level() -> float:
@@ -1511,6 +1553,20 @@ class AutoScannerService:
             "active_trades": {k: dict(v) for k, v in self._active_trades.items()},
             "recent_history": list(self._trade_history[:10]),
         }
+
+    def get_trade_journal_summary(
+        self, symbol: str | None = None, limit: int = 100
+    ) -> dict[str, Any]:
+        """Return persistent SQLite trade journal statistics (WR by pair, WIB hour, regime, MAE/MFE)."""
+        norm_sym = normalize_symbol(symbol) if symbol else None
+        return self._journal.query_summary(symbol=norm_sym, limit=limit)
+
+    def export_trade_journal_csv(
+        self, symbol: str | None = None, limit: int = 1000
+    ) -> str:
+        """Export recorded live trades as RFC-4180 CSV for Excel / Google Sheets / pandas."""
+        norm_sym = normalize_symbol(symbol) if symbol else None
+        return self._journal.export_csv(symbol=norm_sym, limit=limit)
 
     async def _scan_single_symbol(
         self,

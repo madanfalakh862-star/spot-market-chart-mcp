@@ -2743,6 +2743,158 @@ def test_v65_stage3_safety_verifier_blocks_silly_sls_and_3s_poll(monkeypatch: py
     assert btc_rep["sniper_execution_plan"]["structural_sl_source"].endswith("_FAIR_OPT")
 
 
+@pytest.mark.asyncio
+async def test_trade_journal_sqlite_csv_rest_and_mcp(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify v6.6 Trade Journal Logger (SQLite + CSV + MAE/MFE tracking + REST + MCP tool)."""
+    import csv
+    import io
+    from fastmcp.exceptions import ToolError
+    from fastapi.testclient import TestClient
+
+    import main as app_main
+    import mcp_server
+    import scanner as scanner_mod
+    from scanner import AutoScannerService
+    from trade_journal import TradeJournalStore
+
+    db_file = tmp_path / "test_trade_journal.db"
+    sc = AutoScannerService(persist_state=False, journal_db_path=db_file)
+
+    # 1. Lock a live BTCUSD LONG trade with quant metadata, dip adversely (MAE), then hit TP_MAX (MFE)
+    quant_rep = {
+        "live_price": 45000.0,
+        "closed_bar_close": 44995.0,
+        "regime_mode": "TRENDING",
+        "confidence_pct": 81.5,
+        "composite_score": 42.0,
+        "candle_confirmation": {"closed_bar_time": 1796000000},
+        "heavy_math": {
+            "kalman_filter": {"trend_state": "BULLISH_ACCEL", "velocity_atr_ratio": 0.14},
+            "garch_volatility": {"garch_regime": "NORMAL"},
+            "monte_carlo": {"prob_hit_tp1_pct": 68.2, "prob_full_sl_pct": 24.5},
+        },
+        "sniper_execution_plan": {
+            "structural_stop_loss": 44800.0,
+            "break_even_stop_after_tp1": 45005.0,
+            "tp1_math": 45160.0,
+            "tp2_math": 45260.0,
+            "tp_max_math": 45360.0,
+            "entry_anchor_price": 44980.0,
+            "entry_anchor_score": 78.4,
+            "entry_anchor_source": "KDE_FORTRESS_SUPPORT",
+            "sl_wall_source": "TEMBOK_SNR_FAIR_OPT",
+        },
+    }
+    sc._lock_trade_from_signal("BTCUSD", "M15", "EXECUTE_LONG_NOW", quant_rep)
+    # Adverse dip to 44920 -> MAE = 80.0
+    res_dip = await sc.evaluate_active_trade_tick("BTCUSD", live_px=44920.0, send_alerts=False)
+    assert res_dip["locked"] is True
+    # Rally to TP Max 45360 -> closed as TP_MAX_HIT
+    res_win = await sc.evaluate_active_trade_tick("BTCUSD", live_px=45365.0, send_alerts=False)
+    assert res_win["locked"] is False
+    assert res_win["event"] == "TP_MAX_HIT"
+    assert res_win["trade"]["mae_adverse"] == 80.0
+    assert res_win["trade"]["mfe_peak"] == 365.0
+
+    # 2. Log a second trade (XAUUSD SL_HIT) and a cancelled trade (must be skipped!)
+    xau_rep = {
+        "live_price": 3700.0,
+        "closed_bar_close": 3700.0,
+        "regime_mode": "RANGING",
+        "confidence_pct": 74.0,
+        "composite_score": -35.0,
+        "candle_confirmation": {"closed_bar_time": 1796003600},
+        "sniper_execution_plan": {
+            "structural_stop_loss": 3710.0,
+            "break_even_stop_after_tp1": 3699.5,
+            "tp1_math": 3692.0,
+            "tp2_math": 3686.0,
+            "tp_max_math": 3680.0,
+        },
+    }
+    sc._lock_trade_from_signal("XAUUSD", "M15", "EXECUTE_SHORT_NOW", xau_rep)
+    res_sl = await sc.evaluate_active_trade_tick("XAUUSD", live_px=3710.5, send_alerts=False)
+    assert res_sl["event"] == "SL_HIT"
+
+    sc._lock_trade_from_signal("EURUSD", "M15", "EXECUTE_LONG_LIMIT", {
+        "live_price": 1.1020,
+        "closed_bar_close": 1.1020,
+        "candle_confirmation": {"closed_bar_time": 1796007200},
+        "sniper_execution_plan": {
+            "preferred_limit_entry": 1.1000,
+            "structural_stop_loss": 1.0980,
+            "tp1_math": 1.1030,
+            "tp2_math": 1.1045,
+            "tp_max_math": 1.1060,
+        },
+    })
+    await sc.cancel_active_trade("EURUSD", notify_telegram=False)
+
+    # 3. Verify SQLite summary & breakdowns
+    summary = sc.get_trade_journal_summary()
+    assert summary["total_trades"] == 2
+    assert summary["wins"] == 1
+    assert summary["losses"] == 1
+    assert summary["win_rate_pct"] == 50.0
+    assert "EURUSD" not in summary["by_symbol"]  # CANCEL_MANUAL excluded
+    assert summary["by_symbol"]["BTCUSD"]["wins"] == 1
+    assert summary["by_symbol"]["BTCUSD"]["avg_mae_adverse"] == 80.0
+    assert summary["by_symbol"]["XAUUSD"]["losses"] == 1
+    assert summary["by_regime"]["TRENDING"]["win_rate_pct"] == 100.0
+    assert summary["by_regime"]["RANGING"]["win_rate_pct"] == 0.0
+    assert summary["by_outcome"]["TP_MAX_HIT"] == 1
+    assert summary["by_outcome"]["SL_HIT"] == 1
+    assert len(summary["by_hour_wib"]) >= 1
+
+    # Verify persistence across a fresh TradeJournalStore instance on the same file
+    reopened = TradeJournalStore(db_file)
+    assert reopened.query_summary(symbol="BTCUSD")["total_trades"] == 1
+
+    # 4. Verify CSV export
+    csv_text = sc.export_trade_journal_csv()
+    rows = list(csv.DictReader(io.StringIO(csv_text)))
+    assert len(rows) == 2
+    btc_row = next(r for r in rows if r["symbol"] == "BTCUSD")
+    assert btc_row["outcome"] == "TP_MAX_HIT"
+    assert float(btc_row["mae_adverse"]) == 80.0
+    assert btc_row["regime_mode"] == "TRENDING"
+    assert btc_row["kalman_state"] == "BULLISH_ACCEL"
+
+    # 5. Verify REST endpoints (/api/scanner/journal & /api/scanner/export.csv) + MCP tool
+    monkeypatch.setattr(app_main, "auto_scanner", sc)
+    monkeypatch.setattr(scanner_mod, "auto_scanner", sc)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_main.app), base_url="http://test"
+    ) as client:
+        r_json = await client.get("/api/scanner/journal?symbol=BTCUSD&limit=10")
+        assert r_json.status_code == 200
+        body = r_json.json()
+        assert body["total_trades"] == 1
+        assert body["filter_symbol"] == "BTCUSD"
+
+        r_csv = await client.get("/api/scanner/export.csv")
+        assert r_csv.status_code == 200
+        assert "text/csv" in r_csv.headers["content-type"]
+        assert "quant_bot_trade_journal.csv" in r_csv.headers["content-disposition"]
+        assert "BTCUSD" in r_csv.text and "XAUUSD" in r_csv.text
+
+        r_bad = await client.get("/api/scanner/journal?symbol=PAXG")
+        assert r_bad.status_code == 400
+
+    mcp_res = await mcp_server.get_live_trade_journal(symbol="BTCUSD", limit=10)
+    assert mcp_res["total_trades"] == 1
+    assert mcp_res["by_symbol"]["BTCUSD"]["win_rate_pct"] == 100.0
+
+    with pytest.raises(ToolError):
+        await mcp_server.get_live_trade_journal(symbol="PAXG")
+    with pytest.raises(ToolError):
+        await mcp_server.get_live_trade_journal(limit=0)
+
+
+
 
 
 
