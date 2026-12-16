@@ -1118,6 +1118,9 @@ class MarketDataService:
         report["live_bid"] = live_quote.get("bid")
         report["live_ask"] = live_quote.get("ask")
         report["twelvedata_credit_used"] = td_credit_used
+        report["bar_rollover_pending"] = bool(
+            is_td and not market_closed and int(rt_entry.get("synced_bar_ts") or 0) < cur_bar_ts
+        )
         return report
 
     async def get_multi_timeframe_analysis(self, symbol: str) -> dict[str, Any]:

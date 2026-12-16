@@ -2744,154 +2744,178 @@ def test_v65_stage3_safety_verifier_blocks_silly_sls_and_3s_poll(monkeypatch: py
 
 
 @pytest.mark.asyncio
-async def test_trade_journal_sqlite_csv_rest_and_mcp(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Verify v6.6 Trade Journal Logger (SQLite + CSV + MAE/MFE tracking + REST + MCP tool)."""
-    import csv
-    import io
-    from fastmcp.exceptions import ToolError
-    from fastapi.testclient import TestClient
+async def test_v67_live_3s_sync_bid_ask_rollover_spread_sl_floor_and_climax_guard() -> None:
+    """Verify v6.7 fixes:
+    1. Live Bid/Ask execution price sync across Verifier, Optimizer, Telegram card, and Trade Lock.
+    2. Rollover Sync Guard (blocks unsynced 0-34s FX bar) & Early Live-Bar Noise Guard (<8%).
+    3. Spread Guard (>=35% TP1) & Dead-Session Micro-TP1 Guard (blocks 2.15-pip EURUSD noise).
+    4. FX Minimum SL Floor (prevents 3.35-pip EURUSD SL choke while preserving BTC fair cap).
+    5. Extreme Climax LIMIT V-Reversal Guard (blocks BTC LIMIT at |score| >= 92).
+    6. True 3-second live-bar mode (`include_live_bar=True`) in AutoScannerService.
+    """
+    from scanner import (
+        AutoScannerService,
+        _resolve_execution_entry_price,
+        format_telegram_signal_message,
+        optimize_fair_sl_for_signal,
+        verify_signal_safety,
+    )
 
-    import main as app_main
-    import mcp_server
-    import scanner as scanner_mod
-    from scanner import AutoScannerService
-    from trade_journal import TradeJournalStore
+    # 1. Rollover sync pending (0-34s Twelve Data gap) -> VETO_ROLLOVER_SYNC_PENDING
+    ok_roll, code_roll, _ = verify_signal_safety(
+        "EXECUTE_SHORT_NOW",
+        {
+            "symbol": "EURUSD",
+            "bar_rollover_pending": True,
+            "live_price": 1.0700,
+            "live_bid": 1.0699,
+            "live_ask": 1.0701,
+            "sniper_execution_plan": {
+                "structural_stop_loss": 1.0710,
+                "tp1_math": 1.0692,
+                "adaptive_market_unit": 0.0008,
+            },
+        },
+    )
+    assert ok_roll is False and code_roll == "VETO_ROLLOVER_SYNC_PENDING"
 
-    db_file = tmp_path / "test_trade_journal.db"
-    sc = AutoScannerService(persist_state=False, journal_db_path=db_file)
+    # 2. Early live-bar noise (<8% progress in REALTIME_LIVE_5S) -> VETO_EARLY_LIVE_BAR_NOISE
+    ok_early, code_early, _ = verify_signal_safety(
+        "EXECUTE_LONG_NOW",
+        {
+            "symbol": "XAUUSD",
+            "candle_confirmation": {
+                "evaluation_mode": "REALTIME_LIVE_5S",
+                "forming_bar_progress_pct": 3.5,
+            },
+            "live_price": 3650.0,
+            "sniper_execution_plan": {
+                "structural_stop_loss": 3640.0,
+                "tp1_math": 3658.0,
+                "adaptive_market_unit": 6.0,
+            },
+        },
+    )
+    assert ok_early is False and code_early == "VETO_EARLY_LIVE_BAR_NOISE"
 
-    # 1. Lock a live BTCUSD LONG trade with quant metadata, dip adversely (MAE), then hit TP_MAX (MFE)
-    quant_rep = {
-        "live_price": 45000.0,
-        "closed_bar_close": 44995.0,
+    # 3. Dead-session micro-TP1 (2.15 pip EURUSD) -> VETO_DEAD_SESSION_MICRO_TP1
+    ok_micro, code_micro, _ = verify_signal_safety(
+        "EXECUTE_SHORT_NOW",
+        {
+            "symbol": "EURUSD",
+            "live_price": 1.07385,
+            "live_bid": 1.07384,
+            "live_ask": 1.07386,
+            "closed_bar_close": 1.07385,
+            "sniper_execution_plan": {
+                "structural_stop_loss": 1.07420,
+                "tp1_math": 1.07363,  # 2.1 pips < 4.0 pip min floor!
+                "adaptive_market_unit": 0.00025,
+            },
+        },
+    )
+    assert ok_micro is False and code_micro == "VETO_DEAD_SESSION_MICRO_TP1"
+
+    # 4. Wide spread (>= 35% of TP1) -> VETO_SPREAD_TOO_WIDE
+    ok_spr, code_spr, _ = verify_signal_safety(
+        "EXECUTE_SHORT_NOW",
+        {
+            "symbol": "GBPUSD",
+            "live_price": 1.2750,
+            "live_bid": 1.2740,
+            "live_ask": 1.2760,  # 20-pip spread vs 50-pip TP1 = 40% >= 35%
+            "closed_bar_close": 1.2750,
+            "sniper_execution_plan": {
+                "structural_stop_loss": 1.2795,
+                "tp1_math": 1.2690,
+                "adaptive_market_unit": 0.0020,
+            },
+        },
+    )
+    assert ok_spr is False and code_spr == "VETO_SPREAD_TOO_WIDE"
+
+    # 5. Extreme climax LIMIT V-reversal trap (|score| >= 92 on BTCUSD LIMIT) -> VETO_CLIMAX_LIMIT_REVERSAL_TRAP
+    ok_clim, code_clim, _ = verify_signal_safety(
+        "EXECUTE_SHORT_LIMIT",
+        {
+            "symbol": "BTCUSD",
+            "composite_score": -95.7,
+            "live_price": 43632.0,
+            "sniper_execution_plan": {
+                "preferred_limit_entry": 43692.0,
+                "structural_stop_loss": 44020.0,
+                "tp1_math": 43442.0,
+                "adaptive_market_unit": 220.0,
+            },
+        },
+    )
+    assert ok_clim is False and code_clim == "VETO_CLIMAX_LIMIT_REVERSAL_TRAP"
+
+    # 6. Exact Bid/Ask live execution sync across Optimizer, Telegram card, and Trade Lock + FX min SL floor (7.5 pip)
+    eur_rep = {
+        "symbol": "EURUSD",
+        "live_price": 1.07000,
+        "live_bid": 1.06992,
+        "live_ask": 1.07008,
+        "closed_bar_close": 1.07025,
         "regime_mode": "TRENDING",
-        "confidence_pct": 81.5,
-        "composite_score": 42.0,
-        "candle_confirmation": {"closed_bar_time": 1796000000},
-        "heavy_math": {
-            "kalman_filter": {"trend_state": "BULLISH_ACCEL", "velocity_atr_ratio": 0.14},
-            "garch_volatility": {"garch_regime": "NORMAL"},
-            "monte_carlo": {"prob_hit_tp1_pct": 68.2, "prob_full_sl_pct": 24.5},
+        "confidence_pct": 80.0,
+        "candle_confirmation": {
+            "evaluation_mode": "REALTIME_LIVE_5S",
+            "closed_bar_time": 1797400000,
+            "forming_bar_progress_pct": 45.0,
         },
         "sniper_execution_plan": {
-            "structural_stop_loss": 44800.0,
-            "break_even_stop_after_tp1": 45005.0,
-            "tp1_math": 45160.0,
-            "tp2_math": 45260.0,
-            "tp_max_math": 45360.0,
-            "entry_anchor_price": 44980.0,
-            "entry_anchor_score": 78.4,
-            "entry_anchor_source": "KDE_FORTRESS_SUPPORT",
-            "sl_wall_source": "TEMBOK_SNR_FAIR_OPT",
+            "entry_price_active": 1.07025,  # stale closed-bar value before sync
+            "structural_stop_loss": 1.07120,  # 12.8 pip raw SL
+            "tp1_math": 1.06945,              # 4.7 pip TP1 -> 1.50*4.7 = 7.05 pip, but min floor is 7.5 pip!
+            "tp2_math": 1.06900,
+            "tp_max_math": 1.06840,
+            "adaptive_market_unit": 0.00050,
+            "structural_sl_source": "SNR_SL",
         },
     }
-    sc._lock_trade_from_signal("BTCUSD", "M15", "EXECUTE_LONG_NOW", quant_rep)
-    # Adverse dip to 44920 -> MAE = 80.0
-    res_dip = await sc.evaluate_active_trade_tick("BTCUSD", live_px=44920.0, send_alerts=False)
-    assert res_dip["locked"] is True
-    # Rally to TP Max 45360 -> closed as TP_MAX_HIT
-    res_win = await sc.evaluate_active_trade_tick("BTCUSD", live_px=45365.0, send_alerts=False)
-    assert res_win["locked"] is False
-    assert res_win["event"] == "TP_MAX_HIT"
-    assert res_win["trade"]["mae_adverse"] == 80.0
-    assert res_win["trade"]["mfe_peak"] == 365.0
+    assert _resolve_execution_entry_price("EURUSD", "EXECUTE_SHORT_NOW", eur_rep) == 1.06992
+    assert _resolve_execution_entry_price("EURUSD", "EXECUTE_LONG_NOW", eur_rep) == 1.07008
 
-    # 2. Log a second trade (XAUUSD SL_HIT) and a cancelled trade (must be skipped!)
-    xau_rep = {
-        "live_price": 3700.0,
-        "closed_bar_close": 3700.0,
-        "regime_mode": "RANGING",
-        "confidence_pct": 74.0,
-        "composite_score": -35.0,
-        "candle_confirmation": {"closed_bar_time": 1796003600},
-        "sniper_execution_plan": {
-            "structural_stop_loss": 3710.0,
-            "break_even_stop_after_tp1": 3699.5,
-            "tp1_math": 3692.0,
-            "tp2_math": 3686.0,
-            "tp_max_math": 3680.0,
-        },
-    }
-    sc._lock_trade_from_signal("XAUUSD", "M15", "EXECUTE_SHORT_NOW", xau_rep)
-    res_sl = await sc.evaluate_active_trade_tick("XAUUSD", live_px=3710.5, send_alerts=False)
-    assert res_sl["event"] == "SL_HIT"
+    optimize_fair_sl_for_signal("EURUSD", "EXECUTE_SHORT_NOW", eur_rep)
+    # Entry synced to live Bid (1.06992), SL respects >= 7.5 pip floor (1.06992 + 0.00075 = 1.07067)
+    assert eur_rep["sniper_execution_plan"]["entry_price_active"] == 1.06992
+    assert eur_rep["sniper_execution_plan"]["structural_stop_loss"] == 1.07067
 
-    sc._lock_trade_from_signal("EURUSD", "M15", "EXECUTE_LONG_LIMIT", {
-        "live_price": 1.1020,
-        "closed_bar_close": 1.1020,
-        "candle_confirmation": {"closed_bar_time": 1796007200},
-        "sniper_execution_plan": {
-            "preferred_limit_entry": 1.1000,
-            "structural_stop_loss": 1.0980,
-            "tp1_math": 1.1030,
-            "tp2_math": 1.1045,
-            "tp_max_math": 1.1060,
-        },
-    })
-    await sc.cancel_active_trade("EURUSD", notify_telegram=False)
+    tg_msg = format_telegram_signal_message("EURUSD", "M15", "EXECUTE_SHORT_NOW", eur_rep)
+    assert "Entry Sekarang (Bid Live): <code>1.06992</code>" in tg_msg
+    assert "Bid/Ask: <code>1.06992</code> / <code>1.07008</code>" in tg_msg
 
-    # 3. Verify SQLite summary & breakdowns
-    summary = sc.get_trade_journal_summary()
-    assert summary["total_trades"] == 2
-    assert summary["wins"] == 1
-    assert summary["losses"] == 1
-    assert summary["win_rate_pct"] == 50.0
-    assert "EURUSD" not in summary["by_symbol"]  # CANCEL_MANUAL excluded
-    assert summary["by_symbol"]["BTCUSD"]["wins"] == 1
-    assert summary["by_symbol"]["BTCUSD"]["avg_mae_adverse"] == 80.0
-    assert summary["by_symbol"]["XAUUSD"]["losses"] == 1
-    assert summary["by_regime"]["TRENDING"]["win_rate_pct"] == 100.0
-    assert summary["by_regime"]["RANGING"]["win_rate_pct"] == 0.0
-    assert summary["by_outcome"]["TP_MAX_HIT"] == 1
-    assert summary["by_outcome"]["SL_HIT"] == 1
-    assert len(summary["by_hour_wib"]) >= 1
+    sc = AutoScannerService(persist_state=False)
+    locked = sc._lock_trade_from_signal("EURUSD", "M15", "EXECUTE_SHORT_NOW", eur_rep)
+    assert locked["entry_price"] == 1.06992
 
-    # Verify persistence across a fresh TradeJournalStore instance on the same file
-    reopened = TradeJournalStore(db_file)
-    assert reopened.query_summary(symbol="BTCUSD")["total_trades"] == 1
+    # 7. Verify AutoScannerService calls get_realtime_quant_snapshot with include_live_bar=True for trigger TF
+    captured_calls: list[tuple[str, str, bool]] = []
 
-    # 4. Verify CSV export
-    csv_text = sc.export_trade_journal_csv()
-    rows = list(csv.DictReader(io.StringIO(csv_text)))
-    assert len(rows) == 2
-    btc_row = next(r for r in rows if r["symbol"] == "BTCUSD")
-    assert btc_row["outcome"] == "TP_MAX_HIT"
-    assert float(btc_row["mae_adverse"]) == 80.0
-    assert btc_row["regime_mode"] == "TRENDING"
-    assert btc_row["kalman_state"] == "BULLISH_ACCEL"
+    class _CaptureSvc:
+        async def get_realtime_quant_snapshot(
+            self, symbol: str, timeframe: str = "M15", count: int = 250, include_live_bar: bool = True
+        ) -> dict:
+            captured_calls.append((symbol, timeframe, include_live_bar))
+            return {
+                "symbol": symbol,
+                "timeframe": timeframe,
+                "live_price": 44000.0,
+                "closed_bar_close": 44000.0,
+                "twelvedata_credit_used": False,
+                "binary_decision": {"decision": "HARD_NO_TRADE", "allow_trade": False, "blockers": []},
+                "candle_confirmation": {"closed_bar_time": 1797400000},
+                "trade_gate": {"status": "CLEAR"},
+                "heavy_math": {},
+                "sniper_execution_plan": {},
+            }
 
-    # 5. Verify REST endpoints (/api/scanner/journal & /api/scanner/export.csv) + MCP tool
-    monkeypatch.setattr(app_main, "auto_scanner", sc)
-    monkeypatch.setattr(scanner_mod, "auto_scanner", sc)
+    sc_cap = AutoScannerService(service=_CaptureSvc(), inter_symbol_delay_sec=0.0)  # type: ignore[arg-type]
+    await sc_cap.scan_once(timeframe="M15", send_alerts=False, symbols=["BTCUSD"], realtime_tick=True)
+    assert ("BTCUSD", "M15", True) in captured_calls
 
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app_main.app), base_url="http://test"
-    ) as client:
-        r_json = await client.get("/api/scanner/journal?symbol=BTCUSD&limit=10")
-        assert r_json.status_code == 200
-        body = r_json.json()
-        assert body["total_trades"] == 1
-        assert body["filter_symbol"] == "BTCUSD"
-
-        r_csv = await client.get("/api/scanner/export.csv")
-        assert r_csv.status_code == 200
-        assert "text/csv" in r_csv.headers["content-type"]
-        assert "quant_bot_trade_journal.csv" in r_csv.headers["content-disposition"]
-        assert "BTCUSD" in r_csv.text and "XAUUSD" in r_csv.text
-
-        r_bad = await client.get("/api/scanner/journal?symbol=PAXG")
-        assert r_bad.status_code == 400
-
-    mcp_res = await mcp_server.get_live_trade_journal(symbol="BTCUSD", limit=10)
-    assert mcp_res["total_trades"] == 1
-    assert mcp_res["by_symbol"]["BTCUSD"]["win_rate_pct"] == 100.0
-
-    with pytest.raises(ToolError):
-        await mcp_server.get_live_trade_journal(symbol="PAXG")
-    with pytest.raises(ToolError):
-        await mcp_server.get_live_trade_journal(limit=0)
 
 
 

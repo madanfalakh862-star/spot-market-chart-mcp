@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from config import SYMBOLS, TIMEFRAMES, get_twelvedata_api_key
@@ -303,39 +303,5 @@ async def api_scanner_cancel_trade(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@app.get("/api/scanner/journal")
-async def api_scanner_journal(
-    symbol: str | None = Query(default=None),
-    limit: int = Query(default=100, ge=1, le=1000),
-) -> dict[str, Any]:
-    """Return persistent SQLite trade journal statistics (WR by pair, WIB hour, regime, MAE/MFE)."""
-    try:
-        return auto_scanner.get_trade_journal_summary(symbol=symbol, limit=limit)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@app.get("/api/scanner/export.csv")
-async def api_scanner_export_csv(
-    symbol: str | None = Query(default=None),
-    limit: int = Query(default=1000, ge=1, le=10000),
-) -> Response:
-    """Download recorded live trades as CSV for Excel / Google Sheets / quantitative evaluation."""
-    try:
-        csv_text = auto_scanner.export_trade_journal_csv(symbol=symbol, limit=limit)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    filename = (
-        f"quant_bot_trade_journal_{symbol.strip().upper()}.csv"
-        if symbol
-        else "quant_bot_trade_journal.csv"
-    )
-    return Response(
-        content=csv_text,
-        media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-    )
 
 

@@ -268,28 +268,3 @@ async def scan_all_markets(
         raise ToolError(exc.detail) from exc
 
 
-@mcp.tool()
-async def get_live_trade_journal(
-    symbol: str | None = None,
-    limit: int = 50,
-) -> dict[str, Any]:
-    """Read the persistent SQLite Live Trade Journal recorded by the 24/7 Quant Bot Auto-Scanner.
-
-    Returns overall Win Rate, wins/losses, average duration, average SL-to-TP1 ratio,
-    average live MAE float & MFE peak, and structured breakdowns by pair (`by_symbol`),
-    WIB trading hour (`by_hour_wib`), market regime (`by_regime`), outcome (`by_outcome`),
-    plus the latest `limit` closed trades with full entry quant context (Kalman, GARCH, KDE wall, MC probs).
-
-    Optional `symbol` filter: XAUUSD, EURUSD, GBPUSD, USDJPY, or BTCUSD.
-    `limit`: 1 to 500 recent trades (default 50).
-    """
-    from scanner import auto_scanner
-
-    if limit < 1 or limit > 500:
-        raise ToolError(f"Invalid limit '{limit}'. Limit must be between 1 and 500.")
-    try:
-        return auto_scanner.get_trade_journal_summary(symbol=symbol, limit=limit)
-    except ValueError as exc:
-        raise ToolError(str(exc)) from exc
-
-

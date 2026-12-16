@@ -30,7 +30,6 @@ import httpx
 
 from config import SYMBOLS, TIMEFRAMES, normalize_symbol, normalize_timeframe
 from market_data import MarketDataError, MarketDataService, _is_fx_market_closed, market_service
-from trade_journal import TradeJournalStore
 
 ALLOWED_SCAN_TIMEFRAMES = ("M15", "H1")
 
@@ -87,6 +86,66 @@ def get_scanner_poll_seconds() -> float:
     return max(2.5, min(60.0, val))
 
 
+_MIN_TP1_PCT: dict[str, float] = {
+    "EURUSD": 0.00036,  # ~3.9 pips @ 1.07 (kills 2-pip dead-session noise)
+    "GBPUSD": 0.00031,  # ~4.0 pips @ 1.27
+    "USDJPY": 0.00025,  # ~4.0 pips @ 162
+    "XAUUSD": 0.00068,  # ~$2.50 @ 3650
+    "BTCUSD": 0.00125,  # ~$55 @ 44000
+}
+
+_MIN_SL_FLOOR: dict[str, float] = {
+    "EURUSD": 0.00075,  # 7.5 pips floor (prevents 3.35-pip SL sweep!)
+    "GBPUSD": 0.00075,  # 7.5 pips
+    "USDJPY": 0.075,    # 7.5 pips
+    "XAUUSD": 4.50,     # $4.50 floor
+    "BTCUSD": 120.0,    # $120 floor
+}
+
+
+def _resolve_execution_entry_price(
+    symbol: str | None,
+    decision: str,
+    trig_rep: dict[str, Any],
+) -> float | None:
+    """Resolve the single canonical execution price shared by Verifier, SL Optimizer, Telegram, and Trade Lock.
+
+    For MARKET_NOW: uses real live Ask (LONG) / live Bid (SHORT) when available, falling back to live_price,
+    so Telegram entry, broker market price, and locked trade are 100% synchronized.
+    For LIMIT: uses preferred_limit_entry.
+    """
+    is_long = "LONG" in str(decision)
+    is_now = str(decision).endswith("_NOW")
+    sniper = trig_rep.get("sniper_execution_plan") or {}
+    conf = trig_rep.get("candle_confirmation") or {}
+    closed_raw = conf.get("closed_bar_close") or trig_rep.get("closed_bar_close")
+
+    if is_now:
+        live_exec = trig_rep.get("live_ask") if is_long else trig_rep.get("live_bid")
+        entry_raw = (
+            live_exec
+            if live_exec is not None
+            else (
+                trig_rep.get("live_price")
+                if trig_rep.get("live_price") is not None
+                else (sniper.get("entry_price_active") or closed_raw)
+            )
+        )
+    else:
+        entry_raw = (
+            sniper.get("preferred_limit_entry")
+            or sniper.get("entry_price_active")
+            or closed_raw
+        )
+
+    if entry_raw is None:
+        return None
+    sym_u = str(symbol or trig_rep.get("symbol") or "").upper()
+    dec = int((SYMBOLS.get(sym_u) or {}).get("decimals", 2)) if sym_u in SYMBOLS else None
+    val = float(entry_raw)
+    return round(val, dec) if dec is not None else val
+
+
 def verify_signal_safety(
     decision: str,
     trig_rep: dict[str, Any],
@@ -94,16 +153,42 @@ def verify_signal_safety(
 ) -> tuple[bool, str | None, str | None]:
     """Stage-3 Pre-Send Safety Verifier (Second-Opinion Risk Veto before Telegram emit).
 
-    Eliminates silly algorithmic SLs caused by:
-      1. Inverted/crossed TP1 or SL levels relative to live execution price.
-      2. Live-price drift (chasing >= 45% toward TP1 or bleeding >= 35% toward SL since M15 bar close).
-      3. Bloated SL distance (> 2.25x TP1 distance from actual entry, e.g. 400-620 pt drifted BTC SL).
-      4. Sharp live-tick adverse snap (>= 0.20x market unit) during the 2-tick confirmation window.
+    Eliminates desynced & silly algorithmic SLs caused by:
+      1. Unsynced Twelve Data rollover gap (0-34s after M15 close before official bar refreshes).
+      2. Early forming-bar micro-noise (< 8% progress in 3s real-time mode).
+      3. Inverted/crossed TP1 or SL levels relative to exact live Bid/Ask execution price.
+      4. Live-price drift (chasing >= 45% toward TP1 or bleeding >= 35% toward SL).
+      5. Wide spread (>= 35% of TP1) or dead-session micro-TP1 (e.g. 2.15 pip EURUSD).
+      6. Bloated SL distance (> 2.25x TP1 distance from actual entry).
+      7. Extreme climax LIMIT orders (|score| >= 92) that fill late on violent V-reversals.
+      8. Sharp live-tick adverse snap (>= 0.20x market unit) during the 2-tick confirmation window.
     """
     is_long = "LONG" in str(decision)
     is_now = str(decision).endswith("_NOW")
     sniper = trig_rep.get("sniper_execution_plan") or {}
     conf = trig_rep.get("candle_confirmation") or {}
+    sym_u = str(trig_rep.get("symbol") or "").upper()
+
+    # 0a. Twelve Data bar-rollover sync guard (blocks stale RAM bar during +0..+34s before official bar refresh)
+    if trig_rep.get("bar_rollover_pending") is True:
+        return (
+            False,
+            "VETO_ROLLOVER_SYNC_PENDING",
+            "Stage-3 Verifier: menunggu sinkronisasi candle resmi Twelve Data (+35d) agar harga & wick 100% sinkron.",
+        )
+
+    # 0b. Early live-bar noise guard for 3s real-time mode (first ~72s of a brand-new M15 candle)
+    prog_raw = conf.get("forming_bar_progress_pct")
+    if (
+        str(conf.get("evaluation_mode") or "") == "REALTIME_LIVE_5S"
+        and prog_raw is not None
+        and float(prog_raw) < 8.0
+    ):
+        return (
+            False,
+            "VETO_EARLY_LIVE_BAR_NOISE",
+            f"Stage-3 Verifier: candle live baru terbentuk {float(prog_raw):.1f}% (< 8%) — tahan sebentar agar terhindar dari fakeout awal candle.",
+        )
 
     sl_raw = sniper.get("structural_stop_loss")
     tp1_raw = sniper.get("tp1_math") or sniper.get("tp1_safe_1_1r")
@@ -115,13 +200,9 @@ def verify_signal_safety(
     live_raw = trig_rep.get("live_price")
     closed_raw = conf.get("closed_bar_close") or trig_rep.get("closed_bar_close")
 
-    if is_now:
-        entry_raw = live_raw if live_raw is not None else (sniper.get("entry_price_active") or closed_raw)
-    else:
-        entry_raw = sniper.get("preferred_limit_entry") or sniper.get("entry_price_active") or closed_raw
-    if entry_raw is None:
+    entry_px = _resolve_execution_entry_price(sym_u or None, decision, trig_rep)
+    if entry_px is None:
         return True, None, None
-    entry_px = float(entry_raw)
 
     # 1. Strict level geometry integrity (never emit inverted TP1 or already-crossed SL)
     if is_long:
@@ -160,9 +241,31 @@ def verify_signal_safety(
                 f"Stage-3 Verifier: harga live ({live_px}) sudah mundur {adv_drift/ref_sl_d*100:.0f}% ke arah SL dari close bar ({closed_px}) — rawan SL!",
             )
 
-    # 3. Anti-Bloated SL vs TP1 ratio guard from actual execution price
+    # 3. Anti-Bloated SL vs TP1 ratio guard + Spread & Dead-Session Micro-TP1 guards
     sl_dist = abs(entry_px - sl_px)
     tp1_dist = abs(tp1_px - entry_px)
+
+    min_tp1_pct = _MIN_TP1_PCT.get(sym_u)
+    if min_tp1_pct is not None and entry_px > 0:
+        min_tp1 = min_tp1_pct * abs(entry_px)
+        if tp1_dist < min_tp1:
+            return (
+                False,
+                "VETO_DEAD_SESSION_MICRO_TP1",
+                f"Stage-3 Verifier: TP1 terlalu kecil ({tp1_dist:.5g} < min {min_tp1:.5g}) — sesi sepi rawan sweep!",
+            )
+
+    bid_raw = trig_rep.get("live_bid")
+    ask_raw = trig_rep.get("live_ask")
+    if bid_raw is not None and ask_raw is not None and tp1_dist > 0:
+        spread = max(0.0, float(ask_raw) - float(bid_raw))
+        if spread >= 0.35 * tp1_dist:
+            return (
+                False,
+                "VETO_SPREAD_TOO_WIDE",
+                f"Stage-3 Verifier: spread live terlalu lebar ({spread:.5g} = {spread/tp1_dist*100:.0f}% dari TP1) — skip!",
+            )
+
     if sl_dist <= 0 or tp1_dist <= 0 or (sl_dist / tp1_dist) > 2.25:
         ratio = (sl_dist / tp1_dist) if tp1_dist > 0 else 99.0
         return (
@@ -171,7 +274,17 @@ def verify_signal_safety(
             f"Stage-3 Verifier: jarak SL terlalu bengkak ({ratio:.2f}× TP1 > 2.25×) — dibatalkan demi minim SL!",
         )
 
-    # 4. Live 2-tick adverse snap check during 3s confirmation window
+    # 4. Extreme Climax LIMIT V-Reversal Trap Guard (kills late-fill oversold/overbought BTC LIMIT SLs)
+    if not is_now:
+        comp_score = abs(float(trig_rep.get("composite_score") or 0.0))
+        if comp_score >= 92.0:
+            return (
+                False,
+                "VETO_CLIMAX_LIMIT_REVERSAL_TRAP",
+                f"Stage-3 Verifier: skor ekstrem ({comp_score:.1f}) pada order LIMIT rawan ter-fill pas V-reversal — dibatalkan!",
+            )
+
+    # 5. Live 2-tick adverse snap check during 3s confirmation window
     if is_now and first_tick_px is not None and live_raw is not None:
         live_px = float(live_raw)
         unit = float(sniper.get("adaptive_market_unit") or trig_rep.get("atr_14") or 0.0)
@@ -191,12 +304,10 @@ def optimize_fair_sl_for_signal(
     decision: str,
     trig_rep: dict[str, Any],
 ) -> None:
-    """Stage-3 Fair SL-to-TP1 Optimizer: tightens oversized SL so SL stays fair & proportional to TP1.
-
-    - BTCUSD & FX (EURUSD/GBPUSD/USDJPY): caps SL <= min(1.50 * TP1, 1.65 * market_unit), floor 1.05 * unit
-      (slashes BTC Max SL from 350-402 pt down to ~210-285 pt with SL/TP1 ~1.25x & ZERO WR drop!).
-    - XAUUSD: caps SL <= min(1.65 * TP1, 1.85 * market_unit), floor 1.25 * unit
-      (preserves XAUUSD 100% WR anti-sweep while keeping SL proportional to TP1).
+    """Stage-3 Fair SL-to-TP1 Optimizer & Live Entry Sync:
+    - Syncs `entry_price_active` to the exact live execution price (Ask for BUY / Bid for SELL) on *_NOW.
+    - Tightens oversized SL so SL stays fair & proportional to TP1 while enforcing a safe minimum pip floor
+      so FX SLs are never choked down to 3 pips during quiet sessions.
     Mutates trig_rep['sniper_execution_plan'] in place before Telegram emit & trade lock.
     """
     sniper = trig_rep.get("sniper_execution_plan")
@@ -207,17 +318,17 @@ def optimize_fair_sl_for_signal(
     if sl_raw is None or tp1_raw is None:
         return
 
+    sym_u = str(symbol or "").upper()
     is_long = "LONG" in str(decision)
     is_now = str(decision).endswith("_NOW")
-    conf = trig_rep.get("candle_confirmation") or {}
-    if is_now:
-        entry_raw = trig_rep.get("live_price") or sniper.get("entry_price_active") or conf.get("closed_bar_close")
-    else:
-        entry_raw = sniper.get("preferred_limit_entry") or sniper.get("entry_price_active") or conf.get("closed_bar_close")
-    if entry_raw is None:
+    entry_px = _resolve_execution_entry_price(sym_u, decision, trig_rep)
+    if entry_px is None:
         return
 
-    entry_px = float(entry_raw)
+    dec = int((SYMBOLS.get(sym_u) or {}).get("decimals", 2))
+    if is_now:
+        sniper["entry_price_active"] = round(entry_px, dec)
+
     sl_px = float(sl_raw)
     tp1_px = float(tp1_raw)
     sl_d = abs(entry_px - sl_px)
@@ -226,15 +337,14 @@ def optimize_fair_sl_for_signal(
     if sl_d <= 0 or tp1_d <= 0 or unit <= 0:
         return
 
-    sym_u = str(symbol or "").upper()
     if sym_u == "XAUUSD":
         max_ratio, max_u, min_u = 1.65, 1.85, 1.25
     else:
         max_ratio, max_u, min_u = 1.50, 1.65, 1.05
 
-    target_cap = min(max_u * unit, max(min_u * unit, max_ratio * tp1_d))
+    min_sl_abs = float(_MIN_SL_FLOOR.get(sym_u, 0.0))
+    target_cap = max(min_sl_abs, min(max_u * unit, max(min_u * unit, max_ratio * tp1_d)))
     if sl_d > target_cap:
-        dec = int((SYMBOLS.get(sym_u) or {}).get("decimals", 2))
         new_sl = round((entry_px - target_cap) if is_long else (entry_px + target_cap), dec)
         new_dist = abs(entry_px - new_sl)
         sniper["structural_stop_loss"] = new_sl
@@ -359,7 +469,12 @@ def format_telegram_signal_message(
     closed_ts = conf.get("closed_bar_time") or int(time.time())
     time_wib = _wib_str(closed_ts)
 
-    entry_active = sniper.get("entry_price_active", sniper.get("preferred_limit_entry"))
+    resolved_entry = _resolve_execution_entry_price(symbol, decision, quant_h1)
+    entry_active = (
+        resolved_entry
+        if resolved_entry is not None
+        else sniper.get("entry_price_active", sniper.get("preferred_limit_entry"))
+    )
     sl_val = sniper.get("structural_stop_loss")
     tp1_val = sniper.get("tp1_math", sniper.get("tp1_safe_1_1r"))
     tp2_val = sniper.get("tp2_math", sniper.get("take_profit_2r"))
@@ -409,8 +524,16 @@ def format_telegram_signal_message(
     ) if kde_snr_top.get("available") else None
 
     if is_now:
+        bid_v = quant_h1.get("live_bid")
+        ask_v = quant_h1.get("live_ask")
+        exec_side = "Ask Live" if (is_long and ask_v is not None) else ("Bid Live" if (not is_long and bid_v is not None) else "Live")
+        quote_suffix = (
+            f" | Bid/Ask: <code>{float(bid_v):.{price_dec}f}</code> / <code>{float(ask_v):.{price_dec}f}</code>"
+            if (bid_v is not None and ask_v is not None)
+            else ""
+        )
         lines.append(
-            f"• Entry Sekarang: <code>{entry_active}</code> (Sync Tembok · {sniper.get('anchor_source')})"
+            f"• Entry Sekarang ({exec_side}): <code>{entry_active}</code> (Sync Tembok · {sniper.get('anchor_source')}){quote_suffix}"
         )
         if isinstance(kde_entry_zone, dict) and kde_entry_zone.get("zone_low") is not None and kde_entry_zone.get("zone_high") is not None:
             k_grade = str(kde_entry_zone.get("grade") or "KDE_SNR").replace("_", " ")
@@ -735,7 +858,6 @@ class AutoScannerService:
         per_symbol_timeout_sec: float = 45.0,
         persist_state: bool = False,
         state_file: str | Path | None = None,
-        journal_db_path: str | Path | None = None,
     ) -> None:
         self._service = service or market_service
         self._persist_state = bool(persist_state or state_file)
@@ -743,12 +865,6 @@ class AutoScannerService:
             Path(state_file) if state_file else (_default_state_file() if persist_state else None)
         )
         self._state_restored = False
-        resolved_journal_path: str | Path | None = (
-            journal_db_path
-            if journal_db_path is not None
-            else (None if self._persist_state else ":memory:")
-        )
-        self._journal = TradeJournalStore(resolved_journal_path)
         self._external_http = http_client
         self._owned_http: httpx.AsyncClient | None = None
         self._inter_symbol_delay_sec = float(inter_symbol_delay_sec)
@@ -835,7 +951,7 @@ class AutoScannerService:
                 "version": 2,
                 "saved_at": time.time(),
                 "active_trades": self._active_trades,
-                "trade_history": self._trade_history[:20],
+                "trade_history": self._trade_history[:50],
                 "last_alerted": [
                     [k[0], k[1], v[0], v[1]] for k, v in self._last_alerted.items()
                 ],
@@ -856,7 +972,7 @@ class AutoScannerService:
         try:
             data = json.loads(self._state_file.read_text(encoding="utf-8"))
             self._active_trades = {str(k): dict(v) for k, v in (data.get("active_trades") or {}).items()}
-            self._trade_history = list(data.get("trade_history") or [])[:20]
+            self._trade_history = list(data.get("trade_history") or [])[:50]
             for row in data.get("last_alerted") or []:
                 self._last_alerted[(str(row[0]), str(row[1]))] = (int(row[2]), str(row[3]))
             for sym, pair in (data.get("same_dir_cooldown") or {}).items():
@@ -1071,20 +1187,8 @@ class AutoScannerService:
         direction = "LONG" if "LONG" in decision else "SHORT"
         is_now = decision.endswith("_NOW")
 
-        if is_now:
-            entry_px = float(
-                quant_rep.get("live_price")
-                or sniper.get("entry_price_active")
-                or quant_rep.get("closed_bar_close")
-                or 0.0
-            )
-        else:
-            entry_px = float(
-                sniper.get("preferred_limit_entry")
-                or sniper.get("entry_price_active")
-                or quant_rep.get("closed_bar_close")
-                or 0.0
-            )
+        resolved_entry = _resolve_execution_entry_price(symbol, decision, quant_rep)
+        entry_px = float(resolved_entry if resolved_entry is not None else 0.0)
         zone_low = float(sniper.get("entry_zone_low") or entry_px)
         zone_high = float(sniper.get("entry_zone_high") or entry_px)
         initial_sl = float(sniper.get("structural_stop_loss") or entry_px)
@@ -1093,24 +1197,6 @@ class AutoScannerService:
         tp2 = float(sniper.get("tp2_math") or sniper.get("take_profit_2r") or tp1)
         tp_max = float(sniper.get("tp_max_math") or sniper.get("take_profit_3r") or tp2)
         now_ts = time.time()
-        hm = quant_rep.get("heavy_math") or {}
-        kalman = hm.get("kalman_filter") or {}
-        garch = hm.get("garch_volatility") or {}
-        mc = hm.get("monte_carlo") or {}
-        entry_quant_meta = {
-            "regime_mode": quant_rep.get("regime_mode"),
-            "confidence_pct": quant_rep.get("confidence_pct"),
-            "composite_score": quant_rep.get("composite_score"),
-            "kalman_state": kalman.get("trend_state"),
-            "kalman_vel_atr": kalman.get("velocity_atr_ratio"),
-            "garch_regime": garch.get("garch_regime"),
-            "kde_wall_price": sniper.get("entry_anchor_price"),
-            "kde_wall_score": sniper.get("entry_anchor_score"),
-            "prob_tp1_pct": mc.get("prob_hit_tp1_pct"),
-            "prob_sl_pct": mc.get("prob_full_sl_pct"),
-            "anchor_source": sniper.get("entry_anchor_source"),
-            "sl_source": sniper.get("sl_wall_source"),
-        }
 
         trade = {
             "id": f"{symbol}-{timeframe}-{closed_bar_time}",
@@ -1141,7 +1227,6 @@ class AutoScannerService:
             "closed_bar_time": closed_bar_time,
             "last_rev_check_ts": 0.0,
             "reversal_reason": None,
-            "entry_quant_meta": entry_quant_meta,
         }
         trade["wick_watermark"] = int(now_ts // 60) * 60 + 60
         trade["last_checked_ts"] = now_ts
@@ -1178,14 +1263,9 @@ class AutoScannerService:
             "closed_at": closed_at,
         }
         self._trade_history.insert(0, record)
-        if len(self._trade_history) > 20:
-            self._trade_history = self._trade_history[:20]
+        if len(self._trade_history) > 50:
+            self._trade_history = self._trade_history[:50]
         self._pending_confirm.pop((symbol, str(trade["timeframe"])), None)
-        # Persist real executed trade into SQLite Trade Journal (never interrupts live radar on disk error)
-        try:
-            self._journal.log_closed_trade(record)
-        except Exception as exc:  # pragma: no cover
-            self._last_error = f"Trade journal log failed: {exc.__class__.__name__}: {exc}"
         # v6.2 Smart Anti-Revenge Cooldown:
         # - After SL_HIT / EARLY_CUT_REVERSAL: block same-direction re-entry for 2 full bars (30m M15 / 2h H1)
         # - After winning close: block same-direction re-entry for 1 full bar (15m M15 / 1h H1) to kill 1-minute intra-bar re-entries without blocking trend continuations!
@@ -1551,22 +1631,8 @@ class AutoScannerService:
         return {
             "active_count": len(self._active_trades),
             "active_trades": {k: dict(v) for k, v in self._active_trades.items()},
-            "recent_history": list(self._trade_history[:10]),
+            "recent_history": list(self._trade_history[:30]),
         }
-
-    def get_trade_journal_summary(
-        self, symbol: str | None = None, limit: int = 100
-    ) -> dict[str, Any]:
-        """Return persistent SQLite trade journal statistics (WR by pair, WIB hour, regime, MAE/MFE)."""
-        norm_sym = normalize_symbol(symbol) if symbol else None
-        return self._journal.query_summary(symbol=norm_sym, limit=limit)
-
-    def export_trade_journal_csv(
-        self, symbol: str | None = None, limit: int = 1000
-    ) -> str:
-        """Export recorded live trades as RFC-4180 CSV for Excel / Google Sheets / pandas."""
-        norm_sym = normalize_symbol(symbol) if symbol else None
-        return self._journal.export_csv(symbol=norm_sym, limit=limit)
 
     async def _scan_single_symbol(
         self,
@@ -1718,10 +1784,10 @@ class AutoScannerService:
 
         use_rt = realtime_tick and hasattr(self._service, "get_realtime_quant_snapshot")
         if use_rt:
-            # Hybrid LIVE_5S: evaluate new entries strictly on CLOSED candles (zero 51s forming-wick fakeouts!)
-            # while still checking the live forming bar via Anti-Trainwreck Guard & tracking TP/SL every 5s real-time!
+            # v6.7 True 3s Real-Time Live Radar: evaluates live synced bar every 3s (0 extra TD credits!)
+            # protected by Rollover Sync Guard (+35s), Early-Bar Noise Guard (<8%), Spread Guard, & 2-Tick Confirmation!
             trig_rep = await self._service.get_realtime_quant_snapshot(
-                symbol=symbol, timeframe=timeframe, count=250, include_live_bar=False
+                symbol=symbol, timeframe=timeframe, count=250, include_live_bar=True
             )
         else:
             trig_rep = await self._service.get_quant_analysis(
