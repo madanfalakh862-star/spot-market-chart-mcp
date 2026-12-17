@@ -2925,6 +2925,105 @@ async def test_v67_live_3s_sync_bid_ask_rollover_spread_sl_floor_and_climax_guar
     assert sc_cap.timeframe == "M15"
 
 
+@pytest.mark.asyncio
+async def test_v70_precision_single_tp_max_root_filters_and_shield_lifecycle() -> None:
+    """Verify v7.0 root-level upgrades:
+    1. Root filters veto weak score (<45), low confidence (<55%), climax exhaustion (>=92), and OU overextension (>=1.45).
+    2. optimize_fair_sl_for_signal calibrates ONE Precision TP MAX (0.75 * raw_tp1 clamped to [0.55u, 0.85u]) with single_precision_tp_max=True.
+    3. Clean v7.0 Telegram card displays TP MAX Presisi (Close 100%) + Profit Shield (+25% di 58%).
+    4. Active trade triggers PROFIT_SHIELD_ON at 58% (+25% lock) and closes 100% full profit immediately as TP_MAX_HIT on touch.
+    """
+    from scanner import (
+        AutoScannerService,
+        format_telegram_signal_message,
+        optimize_fair_sl_for_signal,
+        verify_signal_safety,
+    )
+
+    base_rep = {
+        "symbol": "XAUUSD",
+        "live_price": 3680.0,
+        "live_bid": 3679.7,
+        "live_ask": 3680.3,
+        "closed_bar_close": 3680.0,
+        "composite_score": 68.0,
+        "confidence_pct": 78.0,
+        "regime_mode": "TRENDING",
+        "heavy_math": {"ornstein_uhlenbeck": {"ou_zscore": 0.45}},
+        "candle_confirmation": {"evaluation_mode": "REALTIME_LIVE_5S", "closed_bar_time": 1797450000},
+        "sniper_execution_plan": {
+            "structural_stop_loss": 3670.0,
+            "tp1_math": 3688.0,
+            "tp2_math": 3696.0,
+            "tp_max_math": 3704.0,
+            "adaptive_market_unit": 8.0,
+            "anchor_source": "TEMBOK_SUPPORT_SNR",
+        },
+    }
+
+    # 1a. Weak score (<45) vetoed
+    r_weak = json.loads(json.dumps(base_rep))
+    r_weak["composite_score"] = 38.0
+    ok_w, code_w, _ = verify_signal_safety("EXECUTE_LONG_NOW", r_weak)
+    assert ok_w is False and code_w == "VETO_WEAK_SCORE_CONVICTION"
+
+    # 1b. Low confidence (<55%) vetoed
+    r_cf = json.loads(json.dumps(base_rep))
+    r_cf["confidence_pct"] = 48.0
+    ok_c, code_c, _ = verify_signal_safety("EXECUTE_LONG_NOW", r_cf)
+    assert ok_c is False and code_c == "VETO_LOW_CONFIDENCE_CONVICTION"
+
+    # 1c. Climax exhaustion (>=92 on NOW) vetoed
+    r_cl = json.loads(json.dumps(base_rep))
+    r_cl["composite_score"] = 95.8
+    ok_cl, code_cl, _ = verify_signal_safety("EXECUTE_LONG_NOW", r_cl)
+    assert ok_cl is False and code_cl == "VETO_CLIMAX_EXHAUSTION_TRAP"
+
+    # 1d. OU overextension (dir * ou_z >= 1.45) vetoed
+    r_ou = json.loads(json.dumps(base_rep))
+    r_ou["heavy_math"]["ornstein_uhlenbeck"]["ou_zscore"] = 1.64
+    ok_ou, code_ou, _ = verify_signal_safety("EXECUTE_LONG_NOW", r_ou)
+    assert ok_ou is False and code_ou == "VETO_OU_OVEREXTENDED"
+
+    # 2. Clean setup passes & calibrates Single Precision TP MAX (0.75 * 7.7 = 5.775, within [0.55*8=4.4, 0.85*8=6.8])
+    r_ok = json.loads(json.dumps(base_rep))
+    ok_good, code_good, _ = verify_signal_safety("EXECUTE_LONG_NOW", r_ok)
+    assert ok_good is True and code_good is None
+
+    optimize_fair_sl_for_signal("XAUUSD", "EXECUTE_LONG_NOW", r_ok)
+    sp = r_ok["sniper_execution_plan"]
+    assert sp["single_precision_tp_max"] is True
+    assert sp["entry_price_active"] == 3680.3  # Ask Live for LONG
+    assert sp["tp_max_math"] == sp["tp1_math"] == sp["tp2_math"]
+    assert 3684.7 <= sp["tp_max_math"] <= 3687.1
+
+    # 3. Clean v7.0 Telegram card
+    card = format_telegram_signal_message("XAUUSD", "M15", "EXECUTE_LONG_NOW", r_ok)
+    assert "TP MAX Presisi (Close 100% Penuh)" in card
+    assert "Profit Shield (+25% otomatis saat 58% menuju TP MAX)" in card
+
+    # 4. Active trade lifecycle: 58% triggers Profit Shield (+25% lock), then touch TP MAX closes 100% as TP_MAX_HIT
+    sc = AutoScannerService(persist_state=False)
+    tr = sc._lock_trade_from_signal("XAUUSD", "M15", "EXECUTE_LONG_NOW", r_ok)
+    assert tr["single_precision_tp_max"] is True
+    tp_d = tr["tp_max"] - tr["entry_price"]
+
+    # Hit 60% of TP MAX -> activates Profit Shield at +25%
+    ev_sh = await sc.evaluate_active_trade_tick(
+        "XAUUSD", live_px=tr["entry_price"] + 0.60 * tp_d, send_alerts=False
+    )
+    assert ev_sh["locked"] is True and ev_sh["event"] == "PROFIT_SHIELD_ON"
+    expected_lock = round(tr["entry_price"] + 0.25 * tp_d, 2)
+    assert ev_sh["trade"]["current_sl"] == expected_lock
+
+    # Touch TP MAX -> immediately closes 100% full profit as TP_MAX_HIT!
+    ev_hit = await sc.evaluate_active_trade_tick(
+        "XAUUSD", live_px=tr["tp_max"] + 0.10, send_alerts=False
+    )
+    assert ev_hit["locked"] is False and ev_hit["event"] == "TP_MAX_HIT"
+
+
+
 
 
 
