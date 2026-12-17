@@ -31,7 +31,7 @@ import httpx
 from config import SYMBOLS, TIMEFRAMES, normalize_symbol, normalize_timeframe
 from market_data import MarketDataError, MarketDataService, _is_fx_market_closed, market_service
 
-ALLOWED_SCAN_TIMEFRAMES = ("M15", "H1")
+ALLOWED_SCAN_TIMEFRAMES = ("M15", "H1", "H4")
 
 
 def _default_state_file() -> Path:
@@ -388,12 +388,15 @@ def get_scanner_risk_config() -> tuple[float, float]:
 
 
 def _seconds_until_next_scan(timeframe: str = "M15", now_ts: float | None = None) -> float:
-    """Compute seconds until the next closed-bar scan (`M15` at :00/:15/:30/:45 + 35s, `H1` at :01:05)."""
+    """Compute seconds until the next closed-bar scan (`M15` +35s, `H1` +65s, `H4` +65s)."""
     now = float(now_ts) if now_ts is not None else time.time()
     tf = timeframe.upper()
     if tf == "M15":
         period = 900
         offset = 35
+    elif tf == "H4":
+        period = 14400
+        offset = 65
     else:
         period = 3600
         offset = 65
@@ -585,7 +588,7 @@ def format_telegram_signal_message(
         cf = htf_summary.get(f"{key}_conf")
         if sc is not None:
             htf_parts.append(f"{label} <code>{sc:+.1f}</code> ({cf}%)")
-    htf_line = " | ".join(htf_parts) if htf_parts else "Terverifikasi"
+    htf_line = " | ".join(htf_parts) if htf_parts else f"Mode Murni <code>{timeframe}</code> (Tanpa Blokir HTF)"
 
     drivers = quant_h1.get("top_bullish_drivers" if is_long else "top_bearish_drivers") or []
     driver_names = ", ".join(str(d.get("name", "")) for d in drivers[:4] if isinstance(d, dict))
@@ -1003,7 +1006,6 @@ class AutoScannerService:
         if self._enabled:
             await self.start()
             if notify_telegram:
-                htf_txt = "H1 + H4" if self._timeframe == "M15" else "H4 + D1"
                 mode_txt = (
                     f"⚡ LIVE {int(self._poll_seconds)} DETIK (RAM Chart + Live Tick · 0 Kredit Extra)"
                     if self._scan_mode == "LIVE_5S"
@@ -1012,7 +1014,7 @@ class AutoScannerService:
                 await self.send_telegram_message(
                     "🟢 <b>AUTO-SCANNER QUANT BOT v4 — AKTIF</b>\n"
                     f"• Radar Mode: <b>{mode_txt}</b>\n"
-                    f"• Timeframe: <b>{self._timeframe}</b> (Filter HTF {htf_txt})\n"
+                    f"• Timeframe: <b>{self._timeframe} Murni</b> (Tanpa Blokir HTF Tersembunyi)\n"
                     f"• Pair Aktif: <code>{', '.join(self._active_symbols)}</code>\n"
                     "• Mesin: <b>Pure Heavy-Math Tembok-ke-Tembok</b> (SL &amp; TP1/TP2/TP Max tanpa R:R)."
                 )
@@ -1035,11 +1037,12 @@ class AutoScannerService:
         return self.get_status()
 
     def set_timeframe(self, timeframe: str) -> dict[str, Any]:
-        """Switch runtime scan timeframe between M15 and H1."""
+        """Switch runtime scan timeframe between M15, H1, and H4 (pure single-TF mode)."""
         tf = normalize_timeframe(timeframe)
         if tf not in ALLOWED_SCAN_TIMEFRAMES:
             raise ValueError(f"Scanner timeframe must be one of {ALLOWED_SCAN_TIMEFRAMES}, got '{timeframe}'.")
         self._timeframe = tf
+        self._pending_confirm.clear()
         self._schedule_changed.set()
         return self.get_status()
 
@@ -1157,7 +1160,6 @@ class AutoScannerService:
     async def send_test_telegram(self) -> dict[str, Any]:
         """Send a test ping to verify Telegram Bot credentials."""
         now_wib = _wib_str(time.time())
-        htf_txt = "H1 + H4" if self._timeframe == "M15" else "H4 + D1"
         mode_txt = (
             f"⚡ LIVE {int(self._poll_seconds)} DETIK (MT5 Style · 0 Kredit Extra)"
             if self._scan_mode == "LIVE_5S"
@@ -1167,7 +1169,7 @@ class AutoScannerService:
             "✅ <b>Quant Bot v4 Auto-Scanner &amp; Remote Control Aktif!</b>\n"
             f"Waktu tes: <code>{now_wib}</code>\n"
             f"• Radar Mode: <b>{mode_txt}</b>\n"
-            f"• Timeframe: <b>{self._timeframe}</b> (Filter HTF {htf_txt})\n"
+            f"• Timeframe: <b>{self._timeframe} Murni</b> (Pilih M15 / H1 / H4 di /menu)\n"
             f"• Pair dipantau: <code>{', '.join(self._active_symbols)}</code>\n"
             "• Fitur: <b>Tembok-ke-Tembok Heavy-Math SL &amp; TP Max (Non-RR)</b> + <b>Remote /menu</b>."
         )
@@ -1810,128 +1812,79 @@ class AutoScannerService:
         blockers = list(trig_bin.get("blockers") or [])
         alert_sent = False
 
-        # Stage 2: ONLY fetch HTF confirmation when trigger TF already passed NumPy Heavy-Math gate!
+        # v6.8 Pure Single-Timeframe Mode: honor the user's chosen timeframe (M15 / H1 / H4) directly!
+        # Zero hidden H1/H4/D1 counter-trend veto (eliminates 6-12h reversal lockouts & saves 66% TD credits).
         if trig_allow:
-            htf_pair = ("H1", "H4") if timeframe == "M15" else ("H4", "D1")
-            htf1_tf, htf2_tf = htf_pair
-            if use_rt:
-                htf1_rep = await self._service.get_realtime_quant_snapshot(
-                    symbol=symbol, timeframe=htf1_tf, count=250, include_live_bar=False
+            direction = "LONG" if "LONG" in decision else "SHORT"
+            cd_entry = self._same_dir_cooldown.get(symbol)
+            now_cd = time.time()
+            if cd_entry is not None and cd_entry[0] == direction and now_cd < cd_entry[1]:
+                rem_min = max(1, int(math.ceil((cd_entry[1] - now_cd) / 60.0)))
+                htf_status = "COOLDOWN_SAME_DIRECTION"
+                blockers.append(
+                    f"Anti-Revenge Cooldown: tunggu {rem_min}m sebelum re-entry {direction} lagi (arah berlawanan tetap boleh masuk)."
                 )
-                if htf1_rep.get("twelvedata_credit_used") and symbol != "BTCUSD" and self._inter_symbol_delay_sec > 0:
-                    await asyncio.sleep(min(self._inter_symbol_delay_sec, 1.0))
-                htf2_rep = await self._service.get_realtime_quant_snapshot(
-                    symbol=symbol, timeframe=htf2_tf, count=250, include_live_bar=False
+            else:
+                if cd_entry is not None and now_cd >= cd_entry[1]:
+                    self._same_dir_cooldown.pop(symbol, None)
+                dedup_key = (symbol, timeframe)
+                prev_p = self._pending_confirm.get(dedup_key)
+                first_tick_px = (
+                    prev_p[3]
+                    if (prev_p is not None and len(prev_p) >= 4 and prev_p[0] == closed_bar_time and prev_p[1] == direction)
+                    else None
                 )
-                td_credit_used = td_credit_used or bool(htf1_rep.get("twelvedata_credit_used")) or bool(htf2_rep.get("twelvedata_credit_used"))
-            else:
-                htf1_rep = await self._service.get_quant_analysis(symbol=symbol, timeframe=htf1_tf, count=250)
-                if symbol != "BTCUSD" and self._inter_symbol_delay_sec > 0:
-                    await asyncio.sleep(min(self._inter_symbol_delay_sec, 1.0))
-                htf2_rep = await self._service.get_quant_analysis(symbol=symbol, timeframe=htf2_tf, count=250)
-
-            trig_score = float(trig_rep.get("composite_score") or 0.0)
-            htf1_score = float(htf1_rep.get("composite_score") or 0.0)
-            htf2_score = float(htf2_rep.get("composite_score") or 0.0)
-            htf1_conf = float(htf1_rep.get("confidence_pct") or 0.0)
-            htf2_conf = float(htf2_rep.get("confidence_pct") or 0.0)
-            htf1_gate = (htf1_rep.get("trade_gate") or {}).get("status", "CLEAR")
-            htf2_gate = (htf2_rep.get("trade_gate") or {}).get("status", "CLEAR")
-            htf_summary = {
-                f"{htf1_tf.lower()}_score": htf1_score,
-                f"{htf1_tf.lower()}_conf": htf1_conf,
-                f"{htf2_tf.lower()}_score": htf2_score,
-                f"{htf2_tf.lower()}_conf": htf2_conf,
-            }
-
-            dir_sign = 1.0 if "LONG" in decision else -1.0
-            if "NO_TRADE_VOLATILITY_SHOCK" in (htf1_gate, htf2_gate):
-                htf_status = "NO_TRADE_HTF_VOLATILITY_SHOCK"
-                blockers.append(f"{htf1_tf}/{htf2_tf} volatility shock active.")
-            elif (dir_sign * htf1_score) <= -18.0:
-                htf_status = f"WAIT_COUNTER_TREND_TO_{htf1_tf}"
-                blockers.append(f"{timeframe} ({decision}) opposes strong {htf1_tf} ({htf1_score:+.1f}).")
-            elif abs(trig_score) >= 85.0 and abs(htf1_score) >= 12.0 and (trig_score * htf1_score) < 0:
-                htf_status = f"WAIT_CLIMAX_COUNTER_{htf1_tf}"
-                blockers.append(f"Extreme {timeframe} climax ({trig_score:+.1f}) opposes {htf1_tf} ({htf1_score:+.1f}).")
-            elif (dir_sign * htf2_score) <= -18.0:
-                htf_status = f"WAIT_COUNTER_TREND_TO_{htf2_tf}"
-                blockers.append(f"{timeframe} ({decision}) opposes strong {htf2_tf} ({htf2_score:+.1f}).")
-            else:
-                direction = "LONG" if "LONG" in decision else "SHORT"
-                cd_entry = self._same_dir_cooldown.get(symbol)
-                now_cd = time.time()
-                if cd_entry is not None and cd_entry[0] == direction and now_cd < cd_entry[1]:
-                    rem_min = max(1, int(math.ceil((cd_entry[1] - now_cd) / 60.0)))
-                    htf_status = "COOLDOWN_SAME_DIRECTION"
-                    blockers.append(
-                        f"Anti-Revenge Cooldown: tunggu {rem_min}m sebelum re-entry {direction} lagi (arah berlawanan tetap boleh masuk)."
-                    )
+                safe_ok, veto_code, veto_reason = verify_signal_safety(
+                    decision=decision,
+                    trig_rep=trig_rep,
+                    first_tick_px=first_tick_px,
+                )
+                if not safe_ok:
+                    htf_status = str(veto_code or "VETO_SAFETY_VERIFIER")
+                    if veto_reason:
+                        blockers.append(veto_reason)
+                    self._pending_confirm.pop(dedup_key, None)
                 else:
-                    if cd_entry is not None and now_cd >= cd_entry[1]:
-                        self._same_dir_cooldown.pop(symbol, None)
-                    dedup_key = (symbol, timeframe)
-                    prev_p = self._pending_confirm.get(dedup_key)
-                    first_tick_px = (
-                        prev_p[3]
-                        if (prev_p is not None and len(prev_p) >= 4 and prev_p[0] == closed_bar_time and prev_p[1] == direction)
-                        else None
-                    )
-                    safe_ok, veto_code, veto_reason = verify_signal_safety(
-                        decision=decision,
-                        trig_rep=trig_rep,
-                        first_tick_px=first_tick_px,
-                    )
-                    if not safe_ok:
-                        htf_status = str(veto_code or "VETO_SAFETY_VERIFIER")
-                        if veto_reason:
-                            blockers.append(veto_reason)
-                        self._pending_confirm.pop(dedup_key, None)
-                    else:
-                        optimize_fair_sl_for_signal(symbol, decision, trig_rep)
-                        htf_status = (
-                            "WALL_TO_WALL_RANGE_READY"
-                            if (htf1_conf < 25.0 and htf2_conf < 25.0)
-                            else "ALIGNED_WALL_TO_WALL_READY"
-                        )
-                        final_allow = True
-                        final_decision = decision
+                    optimize_fair_sl_for_signal(symbol, decision, trig_rep)
+                    htf_status = f"PURE_{timeframe}_WALL_TO_WALL_READY"
+                    final_allow = True
+                    final_decision = decision
 
-                        if send_alerts:
-                            should_fire = True
-                            if realtime_tick:
-                                # 2-tick (6s) anti-flash-wick stability & live-tick reversal confirmation in LIVE mode
-                                live_tick_px = trig_rep.get("live_price")
-                                if prev_p is not None and prev_p[0] == closed_bar_time and prev_p[1] == direction:
-                                    new_cnt = prev_p[2] + 1
-                                    saved_first_px = first_tick_px if first_tick_px is not None else live_tick_px
-                                else:
-                                    new_cnt = 1
-                                    saved_first_px = live_tick_px
-                                self._pending_confirm[dedup_key] = (closed_bar_time, direction, new_cnt, saved_first_px)
-                                should_fire = new_cnt >= 2
+                    if send_alerts:
+                        should_fire = True
+                        if realtime_tick:
+                            # 2-tick (6s) anti-flash-wick stability & live-tick reversal confirmation in LIVE mode
+                            live_tick_px = trig_rep.get("live_price")
+                            if prev_p is not None and prev_p[0] == closed_bar_time and prev_p[1] == direction:
+                                new_cnt = prev_p[2] + 1
+                                saved_first_px = first_tick_px if first_tick_px is not None else live_tick_px
+                            else:
+                                new_cnt = 1
+                                saved_first_px = live_tick_px
+                            self._pending_confirm[dedup_key] = (closed_bar_time, direction, new_cnt, saved_first_px)
+                            should_fire = new_cnt >= 2
 
-                            prev_alert = self._last_alerted.get(dedup_key)
-                            if should_fire and prev_alert != (closed_bar_time, direction):
-                                msg = format_telegram_signal_message(
+                        prev_alert = self._last_alerted.get(dedup_key)
+                        if should_fire and prev_alert != (closed_bar_time, direction):
+                            msg = format_telegram_signal_message(
+                                symbol=symbol,
+                                timeframe=timeframe,
+                                decision=final_decision,
+                                quant_h1=trig_rep,
+                                sizing=None,
+                                htf_summary=htf_summary,
+                            )
+                            tg_res = await self.send_telegram_message(msg)
+                            if tg_res.get("sent"):
+                                self._last_alerted[dedup_key] = (closed_bar_time, direction)
+                                self._lock_trade_from_signal(
                                     symbol=symbol,
                                     timeframe=timeframe,
                                     decision=final_decision,
-                                    quant_h1=trig_rep,
-                                    sizing=None,
-                                    htf_summary=htf_summary,
+                                    quant_rep=trig_rep,
                                 )
-                                tg_res = await self.send_telegram_message(msg)
-                                if tg_res.get("sent"):
-                                    self._last_alerted[dedup_key] = (closed_bar_time, direction)
-                                    self._lock_trade_from_signal(
-                                        symbol=symbol,
-                                        timeframe=timeframe,
-                                        decision=final_decision,
-                                        quant_rep=trig_rep,
-                                    )
-                                    self._alerts_sent += 1
-                                    alert_sent = True
+                                self._alerts_sent += 1
+                                alert_sent = True
         elif realtime_tick:
             # Reset pending confirmation if live signal vanished on this tick
             self._pending_confirm.pop((symbol, timeframe), None)
@@ -2062,13 +2015,15 @@ class AutoScannerService:
         ]
         if self._scan_mode == "LIVE_5S":
             sched_desc = (
-                f"Real-time MT5-style radar every {int(self._poll_seconds)}s from shared chart RAM cache + "
-                f"free Swissquote/Binance ticks (0 extra Twelve Data credits between {self._timeframe} closes)"
+                f"Real-time 3s pure {self._timeframe} radar from shared chart RAM cache + "
+                f"free Swissquote/Binance ticks (0 extra Twelve Data credits, zero hidden HTF veto)"
             )
         elif self._timeframe == "M15":
-            sched_desc = "Every 15m at :00/:15/:30/:45 +35s UTC (strict closed M15 bar + H1/H4 gate; FX/Gold auto-skipped when closed; BTCUSD 24/7)"
+            sched_desc = "Every 15m at :00/:15/:30/:45 +35s UTC (pure M15 bar; FX/Gold auto-skipped when closed; BTCUSD 24/7)"
+        elif self._timeframe == "H4":
+            sched_desc = "Every 4h at 00/04/08/12/16/20:01:05 UTC (pure H4 bar; FX/Gold auto-skipped when closed; BTCUSD 24/7)"
         else:
-            sched_desc = "Hourly at HH:01:05 UTC (strict closed H1 bar + H4/D1 gate; FX/Gold auto-skipped when closed; BTCUSD 24/7)"
+            sched_desc = "Hourly at HH:01:05 UTC (pure H1 bar; FX/Gold auto-skipped when closed; BTCUSD 24/7)"
         return {
             "engine_version": "quant_bot_v4_numpy_minim_sl",
             "scanner_enabled": self._enabled,

@@ -181,13 +181,11 @@ class TelegramRemoteBot:
         is_on = bool(st["scanner_running"] or st["scanner_enabled"])
         tf = str(st["scan_timeframe"])
         mode = str(st.get("scan_mode") or "LIVE_5S")
-        poll_s = int(st.get("poll_seconds") or 5)
-        htf_txt = "H1 + H4" if tf == "M15" else "H4 + D1"
+        poll_s = int(st.get("poll_seconds") or 3)
         active_pairs = st["active_symbols"]
 
         status_badge = "🟢 AKTIF" if is_on else "🔴 MATI (Standby)"
         toggle_btn = "🔴 Matikan Scanner" if is_on else "🟢 Nyalakan Scanner"
-        next_tf = "H1" if tf == "M15" else "M15"
         mode_badge = (
             f"⚡ LIVE {poll_s} DETIK (RAM Chart · 0 Kredit Extra)"
             if mode == "LIVE_5S"
@@ -202,32 +200,39 @@ class TelegramRemoteBot:
             "🤖 <b>QUANT BOT v4 — HEAVY-MATH REMOTE</b>\n"
             f"• Status Auto-Scanner : <b>{status_badge}</b>\n"
             f"• Radar Kecepatan     : <b>{mode_badge}</b>\n"
-            f"• Timeframe &amp; HTF     : <b>{tf}</b> (Filter {htf_txt})\n"
+            f"• Mode Timeframe      : <b>{tf} Murni</b> (Tanpa Blokir H1/H4 Tersembunyi)\n"
             f"• Pair Dipantau       : <code>{', '.join(active_pairs)}</code> ({len(active_pairs)}/{len(SYMBOLS)})\n"
             f"• Sinyal Terkunci     : <b>{locked_cnt} aktif</b> (1 sinyal/pair hingga TP Max/BE+/SL)\n"
             f"• Total Scan / Sinyal : <code>{st['total_scans']}</code> tick · <code>{st['alerts_sent']}</code> sinyal\n\n"
-            "<i>Pilih aksi lewat tombol di bawah:</i>"
+            "<i>Pilih mode TF (M15 / H1 / H4) atau aksi lewat tombol di bawah:</i>"
         )
+        tf_row = [
+            {
+                "text": f"{'✅ ' if tf == opt else '⏱️ '}{opt}",
+                "callback_data": f"cb:set_tf:{opt}",
+            }
+            for opt in ("M15", "H1", "H4")
+        ]
         keyboard = {
             "inline_keyboard": [
+                tf_row,
                 [
                     {"text": toggle_btn, "callback_data": "cb:toggle_scanner"},
-                    {"text": f"⏱️ Ganti ke {next_tf}", "callback_data": "cb:toggle_tf"},
-                ],
-                [
                     {"text": mode_btn, "callback_data": "cb:toggle_mode"},
+                ],
+                [
                     {"text": "🔎 Scan Sekarang", "callback_data": "cb:scan_now"},
-                ],
-                [
                     {"text": active_btn_lbl, "callback_data": "cb:active_trades"},
+                ],
+                [
                     {"text": "🎯 Pilih Pair Scan", "callback_data": "cb:pairs"},
-                ],
-                [
                     {"text": "📊 Analisa Quant", "callback_data": "cb:quant_pick"},
-                    {"text": "💵 Harga Live 5 Pair", "callback_data": "cb:prices"},
                 ],
                 [
+                    {"text": "💵 Harga Live 5 Pair", "callback_data": "cb:prices"},
                     {"text": "🌐 Korelasi 5 Pair", "callback_data": "cb:corr"},
+                ],
+                [
                     {"text": "⚙️ Status Server", "callback_data": "cb:status"},
                 ],
             ]
@@ -238,11 +243,12 @@ class TelegramRemoteBot:
         active = set(self._scanner.active_symbols)
         tf = self._scanner.timeframe
         fx_cnt = sum(1 for s in active if s != "BTCUSD")
-        est_daily = fx_cnt * (92 if tf == "M15" else 23)
+        per_day = 92 if tf == "M15" else (23 if tf == "H1" else 6)
+        est_daily = fx_cnt * per_day
 
         text = (
             "🎯 <b>PILIH PAIR AUTO-SCANNER</b>\n"
-            f"Mode aktif: <b>{tf}</b> | Estimasi kuota Twelve Data: <b>~{est_daily} kredit/hari</b> (batas gratis 800/hari; BTCUSD = 0 kredit).\n"
+            f"Mode aktif: <b>{tf} Murni</b> | Estimasi kuota Twelve Data: <b>~{est_daily} kredit/hari</b> (batas gratis 800/hari; BTCUSD = 0 kredit).\n"
             "Tap pair untuk mengaktifkan / menonaktifkan:"
         )
         all_syms = list(SYMBOLS.keys())
@@ -680,10 +686,20 @@ class TelegramRemoteBot:
                 await self._edit_or_send(chat_id, message_id, txt, reply_markup=kb)
                 return {"handled": True, "action": "toggle_scanner", "enabled": new_state}
 
+            if data.startswith("cb:set_tf:"):
+                req_tf = data.split(":", 2)[2].strip().upper()
+                self._scanner.set_timeframe(req_tf)
+                await self._answer_callback(cq_id, f"⏱️ Mode diganti ke {req_tf} Murni")
+                txt, kb = self._build_main_menu()
+                await self._edit_or_send(chat_id, message_id, txt, reply_markup=kb)
+                return {"handled": True, "action": "set_tf", "timeframe": req_tf}
+
             if data == "cb:toggle_tf":
-                new_tf = "H1" if self._scanner.timeframe == "M15" else "M15"
+                cycle = ("M15", "H1", "H4")
+                cur = self._scanner.timeframe
+                new_tf = cycle[(cycle.index(cur) + 1) % len(cycle)] if cur in cycle else "M15"
                 self._scanner.set_timeframe(new_tf)
-                await self._answer_callback(cq_id, f"⏱️ Timeframe diganti ke {new_tf}")
+                await self._answer_callback(cq_id, f"⏱️ Mode diganti ke {new_tf} Murni")
                 txt, kb = self._build_main_menu()
                 await self._edit_or_send(chat_id, message_id, txt, reply_markup=kb)
                 return {"handled": True, "action": "toggle_tf", "timeframe": new_tf}

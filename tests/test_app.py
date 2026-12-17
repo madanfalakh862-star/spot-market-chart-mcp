@@ -2914,7 +2914,16 @@ async def test_v67_live_3s_sync_bid_ask_rollover_spread_sl_floor_and_climax_guar
 
     sc_cap = AutoScannerService(service=_CaptureSvc(), inter_symbol_delay_sec=0.0)  # type: ignore[arg-type]
     await sc_cap.scan_once(timeframe="M15", send_alerts=False, symbols=["BTCUSD"], realtime_tick=True)
-    assert ("BTCUSD", "M15", True) in captured_calls
+    assert captured_calls == [("BTCUSD", "M15", True)]  # Pure M15 only, zero hidden H1/H4 calls!
+
+    # 8. Verify M15 / H1 / H4 pure timeframe selection via scanner & Telegram cb:set_tf:<TF>
+    sc_cap.set_timeframe("H4")
+    assert sc_cap.timeframe == "H4"
+    sc_cap.set_timeframe("H1")
+    assert sc_cap.timeframe == "H1"
+    sc_cap.set_timeframe("M15")
+    assert sc_cap.timeframe == "M15"
+
 
 
 
