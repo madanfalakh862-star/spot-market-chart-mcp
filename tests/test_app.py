@@ -2075,8 +2075,8 @@ async def test_snr_wall_headroom_and_active_trade_lock_lifecycle(
         )
         bot = TelegramRemoteBot(scanner=scanner, service=svc, http_client=tg_client)  # type: ignore[arg-type]
 
-        # A. Emit SELL LIMIT signal -> locks BTCUSD (using BTCUSD so market is always open 24/7)
-        st1 = await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
+        # A. Emit SELL LIMIT signal on H1 -> locks BTCUSD (M15 BTCUSD/XAUUSD LIMIT is blocked in v7.3 by VETO_LIMIT_ADVERSE_SELECTION)
+        st1 = await scanner.scan_once(timeframe="H1", send_alerts=True, symbols=["BTCUSD"])
         assert st1["alerts_sent"] == 1
         assert st1["locked_trades_count"] == 1
         assert st1["locked_trades"]["BTCUSD"]["status"] == "PENDING_LIMIT"
@@ -2084,7 +2084,7 @@ async def test_snr_wall_headroom_and_active_trade_lock_lifecycle(
 
         # Even if closed_bar_time advances, scanner MUST NOT spam duplicate entry signal while locked!
         svc.bar_t += 900
-        st2 = await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
+        st2 = await scanner.scan_once(timeframe="H1", send_alerts=True, symbols=["BTCUSD"])
         assert st2["alerts_sent"] == 1
         assert len(sent_alerts) == 1
         assert svc.quant_calls == calls_after_lock  # skipped heavy entry scan while locked!
@@ -2119,13 +2119,13 @@ async def test_snr_wall_headroom_and_active_trade_lock_lifecycle(
 
         # Anti-Revenge Same-Direction Cooldown blocks immediate re-entry SHORT right after close!
         svc.bar_t += 900
-        st_cd = await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
+        st_cd = await scanner.scan_once(timeframe="H1", send_alerts=True, symbols=["BTCUSD"])
         assert st_cd["latest_results"]["BTCUSD"]["status"] == "COOLDOWN_SAME_DIRECTION"
         assert scanner.get_active_trades_summary()["active_count"] == 0
 
         # C. Clear cooldown -> test Live Heavy-Math Predictive REVERSAL_PROFIT_CLOSE (>= 25% TP1 profit!)
         scanner._same_dir_cooldown.clear()
-        await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
+        await scanner.scan_once(timeframe="H1", send_alerts=True, symbols=["BTCUSD"])
         await scanner.evaluate_active_trade_tick("BTCUSD", 3748.0, send_alerts=True, now_ts=1797001000.0)
         rev_close = await scanner.evaluate_active_trade_reversal(
             symbol="BTCUSD",
@@ -2145,7 +2145,7 @@ async def test_snr_wall_headroom_and_active_trade_lock_lifecycle(
         # D. Clear cooldown -> test EARLY_CUT_REVERSAL before full SL!
         scanner._same_dir_cooldown.clear()
         svc.bar_t += 900
-        await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
+        await scanner.scan_once(timeframe="H1", send_alerts=True, symbols=["BTCUSD"])
         await scanner.evaluate_active_trade_tick("BTCUSD", 3748.0, send_alerts=True, now_ts=1797002000.0)
         early_cut = await scanner.evaluate_active_trade_reversal(
             symbol="BTCUSD",
@@ -2155,7 +2155,7 @@ async def test_snr_wall_headroom_and_active_trade_lock_lifecycle(
             },
             live_px=3754.0,  # -6 pts (-50% of SL=12)
             send_alerts=True,
-            now_ts=1797003000.0,  # > 900s (1 M15 bar) after fill
+            now_ts=1797005700.0,  # > 3600s (1 H1 bar) after fill
         )
         assert early_cut["event"] == "EARLY_CUT_REVERSAL"
         assert early_cut["locked"] is False
@@ -2164,7 +2164,7 @@ async def test_snr_wall_headroom_and_active_trade_lock_lifecycle(
         # E. Clear cooldown -> test TP2_HIT (+92% lock) -> TP_MAX_HIT unlock
         scanner._same_dir_cooldown.clear()
         svc.bar_t += 900
-        await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
+        await scanner.scan_once(timeframe="H1", send_alerts=True, symbols=["BTCUSD"])
         await scanner.evaluate_active_trade_tick("BTCUSD", 3748.0, send_alerts=True)  # fill
         ev_tp2 = await scanner.evaluate_active_trade_tick("BTCUSD", 3719.0, send_alerts=True)
         assert ev_tp2["event"] == "TP2_HIT"
@@ -2174,22 +2174,22 @@ async def test_snr_wall_headroom_and_active_trade_lock_lifecycle(
         assert ev_max["locked"] is False
         assert "TP MAX KENA (TEMBOK AKHIR)" in sent_alerts[-1]["text"]
 
-        # F. Clear cooldown -> test SL_HIT before TP1 -> unlock & 2-bar (30m) cooldown
+        # F. Clear cooldown -> test SL_HIT before TP1 -> unlock & 2-bar (120m on H1) cooldown
         scanner._same_dir_cooldown.clear()
         svc.bar_t += 900
-        await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
+        await scanner.scan_once(timeframe="H1", send_alerts=True, symbols=["BTCUSD"])
         await scanner.evaluate_active_trade_tick("BTCUSD", 3748.0, send_alerts=True)  # fill
         ev_sl = await scanner.evaluate_active_trade_tick("BTCUSD", 3761.0, send_alerts=True)
         assert ev_sl["event"] == "SL_HIT"
         assert ev_sl["locked"] is False
         assert "STOP LOSS KENA" in sent_alerts[-1]["text"]
         assert "BTCUSD" in scanner._same_dir_cooldown
-        assert scanner._same_dir_cooldown["BTCUSD"][1] - ev_sl["trade"]["closed_at"] >= 1790.0  # 2 M15 bars = 1800s!
+        assert scanner._same_dir_cooldown["BTCUSD"][1] - ev_sl["trade"]["closed_at"] >= 7190.0  # 2 H1 bars = 7200s!
 
         # G. Clear cooldown -> test manual cancel button cb:cancel_trade:BTCUSD & cb:active_trades
         scanner._same_dir_cooldown.clear()
         svc.bar_t += 900
-        await scanner.scan_once(timeframe="M15", send_alerts=True, symbols=["BTCUSD"])
+        await scanner.scan_once(timeframe="H1", send_alerts=True, symbols=["BTCUSD"])
         assert scanner.get_active_trades_summary()["active_count"] == 1
         r_act = await bot.process_update(
             {"callback_query": {"id": "cqa", "data": "cb:active_trades", "message": {"message_id": 1, "chat": {"id": "777555333"}}}}
@@ -2725,7 +2725,7 @@ def test_v65_stage3_safety_verifier_blocks_silly_sls_and_3s_poll(monkeypatch: py
     assert ok6 is True
     assert code6 is None
 
-    # 7. Fair SL-to-TP1 Optimizer slashes bloated 402 pt BTCUSD SL down to fair <= 1.50x TP1 / <= 1.65u!
+    # 7. v7.2 Hard SL Cap slashes bloated 402 pt BTCUSD SL strictly down to <= 150 pt (zero 200+ pt SLs ever!)
     from scanner import optimize_fair_sl_for_signal
 
     btc_rep = {
@@ -2733,14 +2733,33 @@ def test_v65_stage3_safety_verifier_blocks_silly_sls_and_3s_poll(monkeypatch: py
         "sniper_execution_plan": {
             "structural_stop_loss": 45402.0,  # 402 pt bloated SL!
             "tp1_math": 44840.0,              # 160 pt TP1
-            "adaptive_market_unit": 180.0,    # 1.65 * 180 = 297; 1.50 * 160 = 240 -> cap = 240!
+            "adaptive_market_unit": 180.0,
             "structural_sl_source": "TEMBOK_SNR_VOLUME_GARCH_SYNC",
         },
     }
     optimize_fair_sl_for_signal("BTCUSD", "EXECUTE_SHORT_NOW", btc_rep)
-    assert btc_rep["sniper_execution_plan"]["structural_stop_loss"] == 45240.0
-    assert btc_rep["sniper_execution_plan"]["structural_sl_distance"] == 240.0
+    assert btc_rep["sniper_execution_plan"]["structural_stop_loss"] == 45150.0
+    assert btc_rep["sniper_execution_plan"]["structural_sl_distance"] == 150.0
     assert btc_rep["sniper_execution_plan"]["structural_sl_source"].endswith("_FAIR_OPT")
+
+    for sym, entry, bloated_sl, tp1, unit, expected_sl, expected_dist in (
+        ("XAUUSD", 3680.0, 3693.5, 3670.0, 8.0, 3688.0, 8.0),
+        ("EURUSD", 1.15000, 1.15140, 1.14880, 0.0007, 1.15080, 0.0008),
+        ("GBPUSD", 1.32000, 1.32150, 1.31880, 0.0008, 1.32080, 0.0008),
+        ("USDJPY", 150.000, 150.180, 149.880, 0.075, 150.080, 0.08),
+    ):
+        rep = {
+            "live_price": entry,
+            "sniper_execution_plan": {
+                "structural_stop_loss": bloated_sl,
+                "tp1_math": tp1,
+                "adaptive_market_unit": unit,
+                "structural_sl_source": "TEMBOK_SNR_VOLUME_GARCH_SYNC",
+            },
+        }
+        optimize_fair_sl_for_signal(sym, "EXECUTE_SHORT_NOW", rep)
+        assert rep["sniper_execution_plan"]["structural_stop_loss"] == expected_sl
+        assert rep["sniper_execution_plan"]["structural_sl_distance"] == pytest.approx(expected_dist, abs=1e-6)
 
 
 @pytest.mark.asyncio
@@ -2985,8 +3004,47 @@ async def test_v70_precision_single_tp_max_root_filters_and_shield_lifecycle() -
     ok_ou, code_ou, _ = verify_signal_safety("EXECUTE_LONG_NOW", r_ou)
     assert ok_ou is False and code_ou == "VETO_OU_OVEREXTENDED"
 
-    # 2. Clean setup passes & calibrates Single Precision TP MAX (0.75 * 7.7 = 5.775, within [0.55*8=4.4, 0.85*8=6.8])
+    # 1e. v7.3 M15 LIMIT adverse-selection veto on BTCUSD/XAUUSD
+    r_lim = json.loads(json.dumps(base_rep))
+    r_lim["timeframe"] = "M15"
+    r_lim["sniper_execution_plan"]["preferred_limit_entry"] = 3679.0
+    ok_lim, code_lim, _ = verify_signal_safety("EXECUTE_LONG_LIMIT", r_lim)
+    assert ok_lim is False and code_lim == "VETO_LIMIT_ADVERSE_SELECTION"
+
+    # 1f. v7.3 Universal Volatility-Fit guard (BTC ATR > 1.30 * 150 = 195 pt)
+    r_vol = json.loads(json.dumps(base_rep))
+    r_vol["symbol"] = "BTCUSD"
+    r_vol["timeframe"] = "M15"
+    r_vol["live_price"] = 45000.0
+    r_vol["live_bid"] = 44995.0
+    r_vol["live_ask"] = 45005.0
+    r_vol["closed_bar_close"] = 45000.0
+    r_vol["sniper_execution_plan"] = {
+        "structural_stop_loss": 44800.0,
+        "tp1_math": 45200.0,
+        "adaptive_market_unit": 220.0,  # 220 > 1.30 * 150 = 195
+    }
+    ok_vol, code_vol, _ = verify_signal_safety("EXECUTE_LONG_NOW", r_vol)
+    assert ok_vol is False and code_vol == "VETO_VOLATILITY_EXCEEDS_SL_CAP"
+
+    # 1g. v7.3 XAUUSD rollover/Asian stop-hunt window (00-03 UTC / 07-10 WIB)
+    r_hr = json.loads(json.dumps(base_rep))
+    r_hr["timeframe"] = "M15"
+    r_hr["candle_confirmation"] = {"closed_bar_time": 1797469200}  # 2026-12-17 01:00 UTC
+    ok_hr, code_hr, _ = verify_signal_safety("EXECUTE_LONG_NOW", r_hr)
+    assert ok_hr is False and code_hr == "VETO_XAU_ROLLOVER_ASIAN_CHOP"
+
+    # 1h. v7.3 XAUUSD counter-trend SMA20/SMA50 guard
+    r_tr = json.loads(json.dumps(base_rep))
+    r_tr["timeframe"] = "M15"
+    r_tr["candle_confirmation"] = {"closed_bar_time": 1797512400, "trend_sma20_50_dir": -1}  # 13:00 UTC, bearish SMA20<50
+    ok_tr, code_tr, _ = verify_signal_safety("EXECUTE_LONG_NOW", r_tr)
+    assert ok_tr is False and code_tr == "VETO_COUNTER_TREND_SMA20_50"
+
+    # 2. Clean setup passes & calibrates v7.3 Single Precision TP MAX (0.50 * 7.7 = 3.85, within [0.35*8=2.8, 0.50*8=4.0])
     r_ok = json.loads(json.dumps(base_rep))
+    r_ok["timeframe"] = "M15"
+    r_ok["candle_confirmation"] = {"closed_bar_time": 1797512400, "trend_sma20_50_dir": 1}
     ok_good, code_good, _ = verify_signal_safety("EXECUTE_LONG_NOW", r_ok)
     assert ok_good is True and code_good is None
 
@@ -2995,25 +3053,34 @@ async def test_v70_precision_single_tp_max_root_filters_and_shield_lifecycle() -
     assert sp["single_precision_tp_max"] is True
     assert sp["entry_price_active"] == 3680.3  # Ask Live for LONG
     assert sp["tp_max_math"] == sp["tp1_math"] == sp["tp2_math"]
-    assert 3684.7 <= sp["tp_max_math"] <= 3687.1
+    assert 3683.1 <= sp["tp_max_math"] <= 3684.3
 
-    # 3. Clean v7.0 Telegram card
+    # 3. Clean v7.3 Telegram card + default pairs XAUUSD & BTCUSD
+    from scanner import get_default_scanner_symbols
     card = format_telegram_signal_message("XAUUSD", "M15", "EXECUTE_LONG_NOW", r_ok)
+    assert "v7.3" in card
     assert "TP MAX Presisi (Close 100% Penuh)" in card
-    assert "Profit Shield (+25% otomatis saat 58% menuju TP MAX)" in card
+    assert "Profit Shield (+30% otomatis saat 60% menuju TP MAX)" in card
+    assert get_default_scanner_symbols() == ["XAUUSD", "BTCUSD"]
 
-    # 4. Active trade lifecycle: 58% triggers Profit Shield (+25% lock), then touch TP MAX closes 100% as TP_MAX_HIT
+    # 4. Active trade lifecycle: 50% does NOT trigger shield yet, 62% triggers Profit Shield (+30%!), then touch TP MAX closes 100%
     sc = AutoScannerService(persist_state=False)
     tr = sc._lock_trade_from_signal("XAUUSD", "M15", "EXECUTE_LONG_NOW", r_ok)
     assert tr["single_precision_tp_max"] is True
     tp_d = tr["tp_max"] - tr["entry_price"]
 
-    # Hit 60% of TP MAX -> activates Profit Shield at +25%
+    # At 50% of TP MAX -> must NOT trigger Profit Shield yet
+    ev_mid = await sc.evaluate_active_trade_tick(
+        "XAUUSD", live_px=tr["entry_price"] + 0.50 * tp_d, send_alerts=False
+    )
+    assert ev_mid["locked"] is True and ev_mid["event"] is None
+
+    # Hit 62% of TP MAX -> activates Profit Shield at +30%
     ev_sh = await sc.evaluate_active_trade_tick(
-        "XAUUSD", live_px=tr["entry_price"] + 0.60 * tp_d, send_alerts=False
+        "XAUUSD", live_px=tr["entry_price"] + 0.62 * tp_d, send_alerts=False
     )
     assert ev_sh["locked"] is True and ev_sh["event"] == "PROFIT_SHIELD_ON"
-    expected_lock = round(tr["entry_price"] + 0.25 * tp_d, 2)
+    expected_lock = round(tr["entry_price"] + 0.30 * tp_d, 2)
     assert ev_sh["trade"]["current_sl"] == expected_lock
 
     # Touch TP MAX -> immediately closes 100% full profit as TP_MAX_HIT!
@@ -3021,6 +3088,33 @@ async def test_v70_precision_single_tp_max_root_filters_and_shield_lifecycle() -
         "XAUUSD", live_px=tr["tp_max"] + 0.10, send_alerts=False
     )
     assert ev_hit["locked"] is False and ev_hit["event"] == "TP_MAX_HIT"
+
+    # 5. Dedicated Pre-SL Guardian Sentinel cuts confirmed structural reversal at -0.50R BEFORE full SL!
+    tr2 = sc._lock_trade_from_signal("XAUUSD", "M15", "EXECUTE_LONG_NOW", r_ok)
+    sl_d = tr2["entry_price"] - tr2["initial_sl"]
+    cut_px = tr2["entry_price"] - 0.52 * sl_d
+    rev_res = await sc.evaluate_active_trade_reversal(
+        "XAUUSD",
+        quant_rep={
+            "composite_score": -22.0,
+            "heavy_math": {
+                "kalman_filter": {"kalman_velocity_atr": -0.05, "trend_state": "BEARISH_ACCELERATING"},
+                "volume_snr_profile": {"delta_5bar": -0.30, "rvol_ratio": 1.1},
+            },
+            "candle_confirmation": {
+                "last_bar_body_atr": -0.60,
+                "last_bar_clv": -0.75,
+                "forming_bar_progress_pct": 60.0,
+            },
+        },
+        live_px=cut_px,
+        send_alerts=False,
+        now_ts=tr2["opened_at"] + 240.0,  # 4 minutes (>180s), doesn't wait 15 minutes!
+    )
+    assert rev_res["locked"] is False
+    assert rev_res["event"] == "EARLY_CUT_REVERSAL"
+    assert "[Pre-SL Sentinel]" in str(rev_res["trade"].get("reversal_reason") or "")
+
 
 
 

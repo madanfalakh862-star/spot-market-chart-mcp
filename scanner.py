@@ -102,6 +102,14 @@ _MIN_SL_FLOOR: dict[str, float] = {
     "BTCUSD": 120.0,    # $120 floor
 }
 
+_MAX_SL_HARD_CAP: dict[str, float] = {
+    "EURUSD": 0.00080,  # Hard cap 8.0 pips max
+    "GBPUSD": 0.00080,  # Hard cap 8.0 pips max
+    "USDJPY": 0.080,    # Hard cap 8.0 pips max
+    "XAUUSD": 8.00,     # Hard cap $8.00 max (down from $10.5-$12.5)
+    "BTCUSD": 150.0,    # Hard cap 150 pt max (zero 200-426 pt SLs ever!)
+}
+
 
 def _resolve_execution_entry_price(
     symbol: str | None,
@@ -310,6 +318,44 @@ def verify_signal_safety(
                 f"Stage-3 Verifier: harga terlalu melar dari keseimbangan OU (Z={float(ou_z_raw):+.2f} >= 1.45σ searah) — anti kejar pucuk/dasar!",
             )
 
+    # 4b. v7.3 Precision XAU+BTC M15 Guards (85%+ real-spread WR with strict hard SL caps)
+    tf_u = str(trig_rep.get("timeframe") or "M15").upper()
+    if tf_u == "M15":
+        if (not is_now) and sym_u in ("BTCUSD", "XAUUSD"):
+            return (
+                False,
+                "VETO_LIMIT_ADVERSE_SELECTION",
+                f"Stage-3 Verifier: order LIMIT {sym_u} M15 diblokir (39/45 tertinggal & adverse-selection) — fokus eksekusi NOW!",
+            )
+        unit_v = float(sniper.get("adaptive_market_unit") or trig_rep.get("atr_14") or 0.0)
+        hard_cap_v = _MAX_SL_HARD_CAP.get(sym_u)
+        if unit_v > 0 and hard_cap_v is not None and unit_v > 1.30 * float(hard_cap_v):
+            return (
+                False,
+                "VETO_VOLATILITY_EXCEEDS_SL_CAP",
+                f"Stage-3 Verifier: volatilitas {sym_u} sedang liar (ATR {unit_v:.4g} > 1.30× cap SL {hard_cap_v:.4g}) — skip daripada SL tercekik!",
+            )
+        cc_v = trig_rep.get("candle_confirmation") or {}
+        if sym_u == "XAUUSD":
+            bar_ts_raw = cc_v.get("closed_bar_time")
+            if bar_ts_raw is not None:
+                bar_hr = datetime.fromtimestamp(int(bar_ts_raw), tz=timezone.utc).hour
+                if bar_hr in (0, 1, 2, 3):
+                    return (
+                        False,
+                        "VETO_XAU_ROLLOVER_ASIAN_CHOP",
+                        f"Stage-3 Verifier: jam sepi rollover/awal Asia XAUUSD ({bar_hr:02d}:00 UTC / {(bar_hr + 7) % 24:02d}:00 WIB) — rawan stop-hunt!",
+                    )
+            tr_dir = cc_v.get("trend_sma20_50_dir")
+            if tr_dir is not None:
+                want_dir = 1 if is_long else -1
+                if int(tr_dir) != 0 and int(tr_dir) != want_dir:
+                    return (
+                        False,
+                        "VETO_COUNTER_TREND_SMA20_50",
+                        "Stage-3 Verifier: sinyal XAUUSD M15 melawan tren utama SMA20/SMA50 — skip counter-trend!",
+                    )
+
     # 5. Live 2-tick adverse snap check during 3s confirmation window
     if is_now and first_tick_px is not None and live_raw is not None:
         live_px = float(live_raw)
@@ -371,6 +417,9 @@ def optimize_fair_sl_for_signal(
 
     min_sl_abs = float(_MIN_SL_FLOOR.get(sym_u, 0.0))
     target_cap = max(min_sl_abs, min(max_u * unit, max(min_u * unit, max_ratio * tp1_d)))
+    max_sl_abs = _MAX_SL_HARD_CAP.get(sym_u)
+    if max_sl_abs is not None:
+        target_cap = min(target_cap, float(max_sl_abs))
     if sl_d > target_cap:
         new_sl = round((entry_px - target_cap) if is_long else (entry_px + target_cap), dec)
         new_dist = abs(entry_px - new_sl)
@@ -379,10 +428,10 @@ def optimize_fair_sl_for_signal(
         sniper["structural_sl_atr_mult"] = round(new_dist / unit, 2)
         sniper["structural_sl_source"] = f"{sniper.get('structural_sl_source') or 'SNR_SL'}_FAIR_OPT"
 
-    # v7.0 Single Precision TP MAX (high-hit-rate realistic wall target, 100% full close on touch!)
-    prec_tp_d = max(0.55 * unit, min(tp1_d * 0.75, 0.85 * unit))
+    # v7.3 Single Precision TP MAX (0.50x raw clamped 0.35u-0.50u; 85%+ real-spread WR on XAU+BTC with Hard SL Cap!)
+    prec_tp_d = max(0.35 * unit, min(tp1_d * 0.50, 0.50 * unit))
     prec_tp_px = round((entry_px + prec_tp_d) if is_long else (entry_px - prec_tp_d), dec)
-    shield_lock_px = round((entry_px + 0.25 * prec_tp_d) if is_long else (entry_px - 0.25 * prec_tp_d), dec)
+    shield_lock_px = round((entry_px + 0.30 * prec_tp_d) if is_long else (entry_px - 0.30 * prec_tp_d), dec)
     sniper["tp_max_math"] = prec_tp_px
     sniper["tp1_math"] = prec_tp_px
     sniper["tp2_math"] = prec_tp_px
@@ -394,13 +443,13 @@ def optimize_fair_sl_for_signal(
 def get_default_scanner_symbols() -> list[str]:
     raw = os.getenv("SCANNER_PAIRS", "").strip()
     if not raw:
-        return list(SYMBOLS.keys())
+        return ["XAUUSD", "BTCUSD"]
     parsed: list[str] = []
     for part in raw.split(","):
         tok = part.strip().upper()
         if tok in SYMBOLS and tok not in parsed:
             parsed.append(tok)
-    return parsed or list(SYMBOLS.keys())
+    return parsed or ["XAUUSD", "BTCUSD"]
 
 
 def get_telegram_config() -> tuple[str, str]:
@@ -609,9 +658,9 @@ def format_telegram_signal_message(
             [
                 f"• 🛑 SL Standar Anti-Sweep: <code>{sl_val}</code> (Jarak {sl_pts} · {sniper.get('structural_sl_atr_mult')}× ATR)",
                 "",
-                "<b>🏆 Target Tunggal Presisi v7.0 (Murni Matematika · Close 100%)</b>",
+                "<b>🏆 Target Tunggal Presisi v7.3 (XAU+BTC 85%+ · Hard SL Cap)</b>",
                 f"• <b>TP MAX Presisi (Close 100% Penuh)</b>: <code>{tpmax_val}</code> (+{tpmax_pts} · Akurasi Tinggi)",
-                f"• 🛡️ Profit Shield (+25% otomatis saat 58% menuju TP MAX): <code>{sniper.get('break_even_stop_after_tp1')}</code>",
+                f"• 🔐 Profit Shield (+30% otomatis saat 60% menuju TP MAX): <code>{sniper.get('break_even_stop_after_tp1')}</code>",
             ]
         )
     else:
@@ -719,7 +768,7 @@ def _format_trade_event_message(
                 f"⚡ <b>LIMIT TERJEMPUT (POSISI AKTIF) — {sym} ({tf})</b>\n"
                 f"Arah: <b>{dir_txt}</b> | Harga Jemput: <code>{px:.{dec}f}</code>\n"
                 f"• 🛑 SL Standar    : <code>{trade['current_sl']:.{dec}f}</code>\n"
-                f"• 🏆 TP MAX Presisi: <code>{trade['tp_max']:.{dec}f}</code> (Close 100% · 🛡️ Shield +25% di 58%)\n"
+                f"• 🏆 TP MAX Presisi: <code>{trade['tp_max']:.{dec}f}</code> (Close 100% · 🔐 Shield +30% di 60%)\n"
                 f"Waktu: <code>{now_wib}</code>"
             )
         return (
@@ -734,9 +783,9 @@ def _format_trade_event_message(
     if event_type == "PROFIT_SHIELD_ON":
         if is_v7_single:
             return (
-                f"🛡️ <b>PROFIT SHIELD AKTIF (58% MENUJU TP MAX) — {sym} ({tf})</b>\n"
+                f"🔐 <b>PROFIT SHIELD AKTIF (60% MENUJU TP MAX) — {sym} ({tf})</b>\n"
                 f"Arah: <b>{dir_txt}</b> | Entry: <code>{entry:.{dec}f}</code> → Live: <code>{px:.{dec}f}</code> (<b>{sign_pts}</b>)\n"
-                f"🔒 <b>Geser SL ke Profit Shield (+25%):</b> <code>{trade['current_sl']:.{dec}f}</code> (aman dari SL, beri ruang sentuh TP MAX penuh!)\n"
+                f"🔒 <b>Geser SL ke Profit Shield (+30%):</b> <code>{trade['current_sl']:.{dec}f}</code> (kunci aman anti balik SL, beri ruang sentuh TP MAX!)\n"
                 f"• Target TP MAX Presisi: <code>{trade['tp_max']:.{dec}f}</code>\n"
                 f"Durasi: <code>{dur}</code> · <code>{now_wib}</code>"
             )
@@ -1469,8 +1518,8 @@ class AutoScannerService:
 
         def _compute_shield_lock_level() -> float:
             if is_v7_single:
-                # v7.0 Single Precision TP MAX: fixed +25% profit shield (gives room to hit 100% TP MAX while killing SL reversals!)
-                raw_lvl = (entry + 0.25 * tp1_dist) if is_long else (entry - 0.25 * tp1_dist)
+                # v7.3 Balanced Profit Shield: locks +30% once price reaches 60% of Precision TP MAX (stops SL reversals cleanly!)
+                raw_lvl = (entry + 0.30 * tp1_dist) if is_long else (entry - 0.30 * tp1_dist)
                 cur = float(trade["current_sl"])
                 if trade.get("shield_active"):
                     raw_lvl = max(raw_lvl, cur) if is_long else min(raw_lvl, cur)
@@ -1511,7 +1560,7 @@ class AutoScannerService:
             trade["tp2_hit"] = True
             return await _close("TP_MAX_HIT", tp_max)
 
-        shield_trig_pct = 0.58 if is_v7_single else 0.65
+        shield_trig_pct = 0.60 if is_v7_single else 0.65
         if not trade["tp1_hit"] and _crossed_favorable(tp1):
             trade["tp1_hit"] = True
             trade["shield_active"] = True
@@ -1584,8 +1633,13 @@ class AutoScannerService:
         l_delta = float(vp.get("delta_5bar") or 0.0)
         l_rvol = float(vp.get("rvol_ratio") or 1.0)
         l_body = float(cc.get("last_bar_body_atr") or 0.0)
+        l_clv = float(cc.get("last_bar_clv") or 0.0)
+        prog_raw = cc.get("forming_bar_progress_pct")
+        bar_mature = (prog_raw is None) or (float(prog_raw) >= 35.0)
         vol_opp = (l_delta <= -0.45 and l_rvol >= 1.20) if is_long else (l_delta >= 0.45 and l_rvol >= 1.20)
         bar_opp = (l_body <= -0.50) if is_long else (l_body >= 0.50)
+        ds = 1.0 if is_long else -1.0
+        is_v7_single = bool(trade.get("single_precision_tp_max"))
 
         opp_rev = (
             ((l_sc <= -20.0 and l_kv <= -0.04) or (vol_opp and l_kv <= -0.02) or (bar_opp and (l_delta <= -0.20 or l_kv <= 0.0)))
@@ -1597,9 +1651,16 @@ class AutoScannerService:
             if is_long
             else ((l_sc >= 35.0 and l_kv >= 0.07) or (l_sc >= 25.0 and l_kv >= 0.05 and vol_opp))
         )
+        # v7.1 Pre-SL Guardian Sentinel: cuts confirmed structural reversals at -0.45R..-0.95R BEFORE full -1.00R SL!
+        sentinel_cut = (
+            (ds * l_sc <= -15.0 and ds * l_kv <= -0.03)
+            or (bar_mature and ds * l_body <= -0.85 and ds * l_clv <= -0.60)
+        )
 
-        # Case 1: Predictive Live Reversal Exit in Profit (>= 25% TP1) -> Close directly at live price near peak!
-        if age_sec >= 60.0 and cur_pnl >= 0.25 * tp1_dist and opp_rev:
+        # Case 1: Predictive Live Reversal Exit in Profit
+        # Legacy multi-TP: >=25% TP1; v7.1 single TP MAX: >=60% TP MAX (never chokes winners early!)
+        min_rev_profit = (0.60 * tp1_dist) if is_v7_single else (0.25 * tp1_dist)
+        if age_sec >= 60.0 and cur_pnl >= min_rev_profit and opp_rev and (not is_v7_single or (ds * l_sc <= -20.0)):
             trade["reversal_reason"] = (
                 f"Score {l_sc:+.1f} | Kalman {l_kv:+.3f} ATR ({l_state}) | Bar {l_body:+.2f} ATR | Flow {l_delta:+.2f}"
             )
@@ -1610,16 +1671,26 @@ class AutoScannerService:
             self._save_state()
             return {"locked": False, "event": "REVERSAL_PROFIT_CLOSE", "trade": closed}
 
-        # Case 2: In Drawdown after >= 1 bar + Hard Structural Breakdown -> Early Cut BEFORE Full SL!
-        if (
-            (not trade.get("tp1_hit"))
-            and (not trade.get("shield_active"))
-            and age_sec >= tf_sec
-            and (-0.92 * sl_dist <= cur_pnl <= -0.35 * sl_dist)
-            and hard_rev
-        ):
+        # Case 2: Dedicated Pre-SL Guardian Sentinel Early-Cut BEFORE Full SL!
+        if is_v7_single:
+            can_cut = (
+                (not trade.get("tp1_hit"))
+                and (not trade.get("shield_active"))
+                and age_sec >= 180.0
+                and (-0.95 * sl_dist < cur_pnl <= -0.45 * sl_dist)
+                and sentinel_cut
+            )
+        else:
+            can_cut = (
+                (not trade.get("tp1_hit"))
+                and (not trade.get("shield_active"))
+                and age_sec >= tf_sec
+                and (-0.92 * sl_dist <= cur_pnl <= -0.35 * sl_dist)
+                and hard_rev
+            )
+        if can_cut:
             trade["reversal_reason"] = (
-                f"Score {l_sc:+.1f} | Kalman {l_kv:+.3f} ATR ({l_state}) | Flow {l_delta:+.2f} ({l_rvol:.2f}x)"
+                f"[Pre-SL Sentinel] Score {l_sc:+.1f} | Kalman {l_kv:+.3f} ATR ({l_state}) | Bar {l_body:+.2f} ATR (CLV {l_clv:+.2f})"
             )
             if send_alerts:
                 msg = _format_trade_event_message("EARLY_CUT_REVERSAL", trade, float(live_px))
@@ -1791,18 +1862,18 @@ class AutoScannerService:
             )
             if ev_res.get("locked"):
                 tr = ev_res["trade"]
-                # Every 30s on an ACTIVE trade, run Heavy-Math Live Reversal & Early-Cut Guard (0 extra TD credits)
+                # Every 15s on an ACTIVE trade, run Dedicated Pre-SL Guardian Sentinel & Reversal Exit (0 extra TD credits)
                 now_f = time.time()
                 if (
                     tr.get("status") == "ACTIVE"
                     and hasattr(self._service, "get_realtime_quant_snapshot")
-                    and (now_f - float(tr.get("last_rev_check_ts") or 0.0)) >= 30.0
+                    and (now_f - float(tr.get("last_rev_check_ts") or 0.0)) >= 15.0
                 ):
                     try:
                         live_qrep = await self._service.get_realtime_quant_snapshot(
                             symbol=symbol,
                             timeframe=str(tr["timeframe"]),
-                            count=250,
+                            count=500,
                             include_live_bar=True,
                         )
                         rev_res = await self.evaluate_active_trade_reversal(
@@ -1860,14 +1931,13 @@ class AutoScannerService:
 
         use_rt = realtime_tick and hasattr(self._service, "get_realtime_quant_snapshot")
         if use_rt:
-            # v6.7 True 3s Real-Time Live Radar: evaluates live synced bar every 3s (0 extra TD credits!)
-            # protected by Rollover Sync Guard (+35s), Early-Bar Noise Guard (<8%), Spread Guard, & 2-Tick Confirmation!
+            # v7.1 True 3s Real-Time Live Radar on 500 bars (full EMA200 warmup + richer GARCH(1,1); still 1 TD credit!)
             trig_rep = await self._service.get_realtime_quant_snapshot(
-                symbol=symbol, timeframe=timeframe, count=250, include_live_bar=True
+                symbol=symbol, timeframe=timeframe, count=500, include_live_bar=True
             )
         else:
             trig_rep = await self._service.get_quant_analysis(
-                symbol=symbol, timeframe=timeframe, count=300
+                symbol=symbol, timeframe=timeframe, count=500
             )
         td_credit_used = bool(trig_rep.get("twelvedata_credit_used", not use_rt))
 

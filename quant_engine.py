@@ -2518,6 +2518,12 @@ def compute_quant_analysis(
         "closed_bar_time": closed_bar_time,
         "closed_bar_close": _safe_round(last_close, price_dec),
         "last_bar_body_atr": _safe_round(last_bar_body_atr, 2),
+        "last_bar_clv": _safe_round(last_bar_clv, 2),
+        "trend_sma20_50_dir": (
+            (1 if sma20 > sma50 else (-1 if sma20 < sma50 else 0))
+            if (sma20 is not None and sma50 is not None)
+            else None
+        ),
         "forming_bar_excluded": forming_candle is not None,
         "forming_bar_time": int(forming_candle["time"]) if forming_candle is not None else None,
         "forming_live_price": _safe_round(live_ref_price, price_dec),
